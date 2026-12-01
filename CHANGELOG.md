@@ -53,6 +53,17 @@ New in fping 5.6:
   `Config.dont_fragment` become `pmtu: Socket.Pmtu` (`.default`,
   `.dont_fragment`, `.fragment`).
 - `-J` cannot be combined with `-N`, `-x` or `-X` (`ce9e1a9`).
+- `--print-reply-dst`: the destination address a reply arrived with,
+  printed as ` (Reply-DST <addr>)` before TOS/TTL, or `"replyDst"` in JSON
+  (`292d56f`, `acb6579`, `8163e28`). zfping reads it from `IP_PKTINFO` /
+  `IPV6_RECVPKTINFO`, so it is known on unprivileged IPv4 ping sockets too,
+  where fping prints `unknown` (fping takes it from the IP header, which
+  only a raw socket sees). Library: `Config.recv_dst`, `ReplyInfo.dst`,
+  `socket.Options.recv_dst`, `RecvInfo.dst`.
+
+Also fixed: a long option that takes no value, given one (`--quiet=1`),
+is rejected like fping does (`option takes no arguments -- 'quiet'`, exit
+1); zfping used to ignore the value.
 
 Also: the per-target `attempts`, `sent`, `recv` and `duplicates` counters
 saturate instead of overflowing (a `u32` wraps after ~72 minutes of
@@ -61,17 +72,40 @@ now `?i64` (`null` until the first packet).
 
 ### Pending upstream (deferred)
 
-To be implemented once the change reaches an upstream release tag
-(Compatible-with release is `v5.5`):
+Nothing: `--print-reply-dst` (deferred since 0.1.3) shipped in fping
+5.6-rc1 and is implemented above.
 
-- `--print-reply-dst` and the JSON `src` field (upstream `292d56f`,
-  `e269abd`, `acb6579`, IPv6 in `8163e28`; unreleased as of v5.5). Prints
-  the local address a reply arrived on, for both IPv4 and IPv6. `socket.zig`
-  builds `IP_PKTINFO`/`IPV6_PKTINFO` only for *sending* (`--oiface`); the
-  receive path enables `RECVTTL`/`RECVTOS` but not
-  `IP_PKTINFO`/`IPV6_RECVPKTINFO`, so this needs the receive socket options,
-  cmsg parsing for the reply's destination address, and that address carried
-  through the reply struct into the renderers in `src/cli/output.zig`.
+### Upstream commits reviewed
+
+Reviewed `develop` up to `6e3220e` (2026-11-29, v5.6-rc1 plus two
+commits); the previous pin was `8163e28`. 60 commits touch `src/`/`doc/`.
+
+| upstream | change | disposition |
+| --- | --- | --- |
+| `dd892bc` | `-i` does not delay the first ping | ported |
+| `fa5f052` | second ping scheduled from the first actual send | ported |
+| `344fcdc` | 64-bit loss percentage and outage | ported |
+| `3f73653` | duplicate handling; no duplicate line under `-q` | ported (the rest was already equivalent: per-seq `answered`) |
+| `b9eaf1a` | replies to other retries are not duplicates | already equivalent (every retry has its own seq) |
+| `24bf78f` | EINTR in select(), `-Q` counters kept on SIGQUIT | ported |
+| `8320a6e` | received length to the decoders, quoted protocol check | ported (quoted protocol; lengths were already checked) |
+| `3c88c13` | strict numeric options, `-p >= 0.001` for root | ported |
+| `8b2dafb` | `-g` range limits and wraparound | ported |
+| `c2b0542` | JSON string escaping | ported |
+| `ce9e1a9` | `-J` with `-N`/`-x`/`-X` rejected | ported |
+| `40f852a`, `847bbe0` | `--frag` | ported |
+| `4f2b926` | `--print-reply-dst` IPV6_PKTINFO fallback (RFC 2292) | n/a (Linux); the option itself is ported, via `IP_PKTINFO`/`IPV6_RECVPKTINFO` |
+| `178133a`, `6a46dbf` | avg RTT overflow, negative RTT clamp | already equivalent (`u64` ns, clamped) |
+| `749dbae` | unallocated seqmap slots | already equivalent (`?Entry`) |
+| `4814b97`, `4b0f88f` | loop-mode event ring sizing | n/a (no per-host ring) |
+| `b87f2b3`, `4bcc11d` | realtime clock for wall-clock output, timestamp formatting guards | already equivalent |
+| `6e7c2a0` | close the unused socket before main_loop | already equivalent (sockets opened per needed family) |
+| `c24d69c`, `c1797a5`, `e3ca540`, `985083a` | checksum over-read, 1-byte cmsg, cmsg alignment, IP_PKTINFO guard | already equivalent |
+| `d959726`, `39bbfd2`, `9ce4242`, `ce5ccde`, `50f0856` | `--oiface` setup order, usage defaults, dead output code | already equivalent |
+| `1d5795c` | `-4` socket check, single-stack resolver narrowing | deferred (low priority; single-stack hosts only) |
+| `cfae41e`, `03c2376`, `9d35194`, `9a1d693`, `afb3d99`, `87c026a`, `173222c` | getnameinfo guard, per-platform `--oiface`, F_GETFL, setuid, macOS/BSD TOS | n/a (Linux-only, no libc, no setuid) |
+| `6a39cfa`, `b983a73`, `6e574ac`, `f100da3`, `ba86888`, `64c3af8`, `22c739c`, `bef5820`, `0ef2226`, `a22d8b9`, `0ed997e`, `aad078a`, `8c70c18`, `0e8eca4`, `80da2aa`, `d10ba25` | refactors, compiler warnings, build | skipped (upstream-internal) |
+| `b092635`, `89e5e17`, `e7179c7`, `ef80b29`, `bc500a2`, `75822e2` | coverage markers, defensive guards, C unit tests | n/a |
 
 ## 0.2.2 — Zig 0.17.1, IPv6 with an IPv4 tail (2026-11-07)
 

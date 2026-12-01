@@ -35,6 +35,7 @@ const option_seeds = [_][]const u8{
     fuzz_driver.seed("-4\x00-6\x00--ipv4\x00h"),
     fuzz_driver.seed("-c"), // missing value
     fuzz_driver.seed("--bogus"),
+    fuzz_driver.seed("--print-ttl=1\x00h"), // flag given a value
     fuzz_driver.seed("-aqeZ\x00h"), // unknown flag inside a cluster
     fuzz_driver.seed(""),
 };
@@ -42,10 +43,11 @@ const option_seeds = [_][]const u8{
 const flag_letters = "46aAdDeghJlmMnNoqRsuv";
 const value_letters = "bBcCfHiIkOpQrStxX";
 const long_flags = [_][]const u8{
-    "ipv4",         "ipv6",           "generate",  "loop",      "all",     "dontfrag", "random",
-    "check-source", "icmp-timestamp", "alive",     "addr",      "address", "rdns",     "timestamp",
-    "elapsed",      "json",           "name",      "netdata",   "outage",  "quiet",    "stats",
-    "unreach",      "version",        "print-tos", "print-ttl", "help",    "bogus",    "frag",
+    "ipv4",            "ipv6",           "generate",  "loop",      "all",     "dontfrag", "random",
+    "check-source",    "icmp-timestamp", "alive",     "addr",      "address", "rdns",     "timestamp",
+    "elapsed",         "json",           "name",      "netdata",   "outage",  "quiet",    "stats",
+    "unreach",         "version",        "print-tos", "print-ttl", "help",    "bogus",    "frag",
+    "print-reply-dst",
 };
 const long_values = [_][]const u8{
     "size",   "backoff",   "count",  "vcount",           "file",
@@ -140,7 +142,13 @@ fn optionsHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
             }
         },
         3 => {
-            gen.add(&.{ "--", long_flags[src.index(long_flags.len)] });
+            const flag = long_flags[src.index(long_flags.len)];
+            // Now and then a value a flag does not take ("takes no arguments").
+            if (src.index(8) == 0) {
+                gen.add(&.{ "--", flag, "=", value_pool[src.index(value_pool.len)] });
+            } else {
+                gen.add(&.{ "--", flag });
+            }
             used_long = true;
         },
         4 => {
@@ -181,6 +189,7 @@ fn checkArgv(gpa: std.mem.Allocator, args: []const []const u8, shape: Shape) !vo
         switch (e) {
             error.UnknownOption => fuzz_driver.hit("err_unknown"),
             error.MissingValue => fuzz_driver.hit("err_missing"),
+            error.UnexpectedValue => fuzz_driver.hit("err_flag_value"),
             error.InvalidValue => fuzz_driver.hit("err_invalid"),
             error.OutOfMemory => return e,
         }
@@ -270,6 +279,7 @@ test "fuzz harness: options reaches every branch in 500 seeds" {
         "parsed_ok",
         "err_unknown",
         "err_missing",
+        "err_flag_value",
         "err_invalid",
         "with_targets",
         "dashdash",

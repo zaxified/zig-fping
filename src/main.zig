@@ -89,6 +89,7 @@ const usage_text =
     \\   -X, --fast-reachable=N exits true immediately when N hosts are found
     \\       --print-tos    show received TOS value
     \\       --print-ttl    show IP TTL value
+    \\       --print-reply-dst show the destination address of the received reply packet
     \\   -h, --help         show this help
     \\
 ;
@@ -113,11 +114,12 @@ pub fn main(init: std.process.Init) !void {
         // which dumps the whole usage text to stderr. The hint names "fping"
         // literally (so does upstream regardless of argv[0]).
         switch (e) {
-            error.UnknownOption, error.MissingValue => {
-                const what: []const u8 = if (e == error.UnknownOption)
-                    "invalid option"
-                else
-                    "option requires an argument";
+            error.UnknownOption, error.MissingValue, error.UnexpectedValue => {
+                const what: []const u8 = switch (e) {
+                    error.UnknownOption => "invalid option",
+                    error.MissingValue => "option requires an argument",
+                    else => "option takes no arguments",
+                };
                 err.print("{s}: {s} -- '{s}'\n", .{ args[0], what, diag.text }) catch {};
                 err.writeAll("see 'fping -h' for usage information\n") catch {};
                 err.flush() catch {};
@@ -190,6 +192,7 @@ pub fn main(init: std.process.Init) !void {
         .random_payload = opts.random_data,
         .icmp_timestamp = opts.icmp_timestamp,
         .check_source = opts.check_source,
+        .recv_dst = opts.print_reply_dst,
         .ttl = if (opts.ttl) |t| @intCast(t) else null, // <= 255 (validate)
         .tos = opts.tos,
         .pmtu = if (opts.dont_frag) .dont_fragment else if (opts.frag) .fragment else .default,

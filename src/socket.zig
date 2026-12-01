@@ -94,6 +94,10 @@ pub const Options = struct {
     /// the normal receive path, RAW sockets get them as ordinary packets.
     /// Ignored for RAW sockets. Off by default (fping does not do this).
     recv_errors: bool = false,
+    /// Report the destination address of every received packet in
+    /// RecvInfo.dst (IP_PKTINFO / IPV6_RECVPKTINFO; fping
+    /// --print-reply-dst). Works on RAW and DGRAM ("ping") sockets.
+    recv_dst: bool = false,
     /// Source address to bind (fping -S). Must match the socket family.
     source: ?union(Family) {
         v4: linux.sockaddr.in,
@@ -112,6 +116,16 @@ pub const RecvInfo = struct {
     tos: ?u8 = null,
     /// Source address of the packet (sockaddr bytes, family-specific).
     src: SrcAddr = .none,
+    /// Destination address of the packet as it arrived (the IP header's
+    /// destination), when Options.recv_dst asked for it.
+    dst: DstAddr = .none,
+
+    pub const DstAddr = union(enum) {
+        none,
+        /// Network byte order.
+        v4: [4]u8,
+        v6: [16]u8,
+    };
 
     pub const SrcAddr = union(enum) {
         none,
@@ -232,6 +246,7 @@ pub fn open(family: Family, mode: Mode, opts: Options) OpenError!Socket {
         .v4 => {
             setOptInt(fd, linux.SOL.IP, linux.IP.RECVTTL, 1);
             setOptInt(fd, linux.SOL.IP, linux.IP.RECVTOS, 1);
+            if (opts.recv_dst) setOptInt(fd, linux.SOL.IP, linux.IP.PKTINFO, 1);
             if (opts.ttl) |v| setOptInt(fd, linux.SOL.IP, linux.IP.TTL, @as(u32, v));
             if (opts.tos) |v| setOptInt(fd, linux.SOL.IP, linux.IP.TOS, @as(u32, v));
             switch (opts.pmtu) {
@@ -243,6 +258,7 @@ pub fn open(family: Family, mode: Mode, opts: Options) OpenError!Socket {
         .v6 => {
             setOptInt(fd, linux.SOL.IPV6, linux.IPV6.RECVHOPLIMIT, 1);
             setOptInt(fd, linux.SOL.IPV6, linux.IPV6.RECVTCLASS, 1);
+            if (opts.recv_dst) setOptInt(fd, linux.SOL.IPV6, linux.IPV6.RECVPKTINFO, 1);
             if (opts.ttl) |v| setOptInt(fd, linux.SOL.IPV6, linux.IPV6.UNICAST_HOPS, @as(u32, v));
             if (opts.tos) |v| setOptInt(fd, linux.SOL.IPV6, linux.IPV6.TCLASS, @as(u32, v));
             switch (opts.pmtu) {
@@ -685,6 +701,19 @@ fn parseControl(control: []const u8, info: *RecvInfo) void {
             if (data.len >= 4) info.ttl = @truncate(std.mem.bytesToValue(u32, data[0..4]));
         } else if (cmsg.level == linux.SOL.IPV6 and cmsg.type == linux.IPV6.TCLASS) {
             if (data.len >= 4) info.tos = @truncate(std.mem.bytesToValue(u32, data[0..4]));
+        } else if (cmsg.level == linux.SOL.IP and cmsg.type == linux.IP.PKTINFO) {
+            // ipi_addr is the header destination (ipi_spec_dst the local
+            // address routing picked) — what fping prints from ip_dst.
+            if (data.len >= @sizeOf(linux.in_pktinfo)) {
+                const pi = std.mem.bytesToValue(linux.in_pktinfo, data[0..@sizeOf(linux.in_pktinfo)]);
+                info.dst = .{ .v4 = std.mem.toBytes(pi.addr) };
+            }
+        } else if (cmsg.level == linux.SOL.IPV6 and cmsg.type == linux.IPV6.PKTINFO) {
+            if (data.len >= @sizeOf(linux.in6_pktinfo)) {
+                const pi = std.mem.bytesToValue(linux.in6_pktinfo, data[0..@sizeOf(linux.in6_pktinfo)]);
+                // fping treats an unspecified (::) address as unknown.
+                if (!std.mem.allEqual(u8, &pi.addr, 0)) info.dst = .{ .v6 = pi.addr };
+            }
         }
 
         // CMSG_NXTHDR: advance by len rounded up to cmsghdr alignment.
@@ -722,6 +751,36 @@ test "parseControl reads host-order ints and timestamps" {
     parseControl(buf[0..off], &info);
     try std.testing.expectEqual(@as(?u8, 63), info.ttl);
     try std.testing.expectEqual(@as(?u8, 0x20), info.tos);
+}
+
+test "parseControl reads the reply destination from IP_PKTINFO / IPV6_PKTINFO" {
+    var buf: [256]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    var off: usize = 0;
+    // ipi_addr (header destination) differs from ipi_spec_dst on purpose.
+    const pi4: linux.in_pktinfo = .{
+        .ifindex = 1,
+        .spec_dst = std.mem.bytesToValue(u32, &[4]u8{ 127, 0, 0, 1 }),
+        .addr = std.mem.bytesToValue(u32, &[4]u8{ 127, 0, 0, 2 }),
+    };
+    appendCmsg(&buf, &off, linux.SOL.IP, linux.IP.PKTINFO, std.mem.asBytes(&pi4));
+    var info: RecvInfo = .{ .packet = &.{} };
+    parseControl(buf[0..off], &info);
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 2 }, info.dst.v4);
+
+    off = 0;
+    const pi6: linux.in6_pktinfo = .{ .addr = .{ 0x20, 0x01, 0x0d, 0xb8 } ++ @as([11]u8, @splat(0)) ++ .{1}, .ifindex = 1 };
+    appendCmsg(&buf, &off, linux.SOL.IPV6, linux.IPV6.PKTINFO, std.mem.asBytes(&pi6));
+    info = .{ .packet = &.{} };
+    parseControl(buf[0..off], &info);
+    try std.testing.expectEqual(pi6.addr, info.dst.v6);
+
+    // An unspecified address stays unknown, as in fping.
+    off = 0;
+    const unspec: linux.in6_pktinfo = .{ .addr = @splat(0), .ifindex = 1 };
+    appendCmsg(&buf, &off, linux.SOL.IPV6, linux.IPV6.PKTINFO, std.mem.asBytes(&unspec));
+    info = .{ .packet = &.{} };
+    parseControl(buf[0..off], &info);
+    try std.testing.expectEqual(RecvInfo.DstAddr.none, info.dst);
 }
 
 test "parseSrc reads the host-order address family" {

@@ -200,6 +200,7 @@ golden "reachable met -x"       full -x 1 -r 0 -t 100 127.0.0.1 192.0.2.9
 golden "reachable unmet -x"     full -x 2 -r 0 -t 100 127.0.0.1 192.0.2.9
 golden "unknown host"           full -t 100 nonexistent.invalid.zzz
 golden "unknown option"         full --bogus
+golden "flag given a value"     full --quiet=1 127.0.0.1
 golden "missing option value"   full -c
 golden "-4 -6 conflict"         full -4 -6 127.0.0.1
 golden "targets from file"      full -t 200 -f "$TMP/targets"
@@ -341,6 +342,11 @@ if ref_ge 5 6; then
     golden "v5.6 --frag"            full --frag -c 1 127.0.0.1
     golden "v5.6 -M with --frag"    full -M --frag -c 1 127.0.0.1
     golden "v5.6 --frag with -M"    full --frag -M -c 1 127.0.0.1
+    # --print-reply-dst (292d56f..8163e28): the reply's destination address.
+    golden "v5.6 --print-reply-dst"  full --print-reply-dst -c 1 127.0.0.1 ::1
+    golden "v5.6 reply-dst -J ttl"   full -J --print-reply-dst --print-ttl -c 1 127.0.0.1 ::1
+    golden "v5.6 reply-dst -a"       full --print-reply-dst -a 127.0.0.1
+    golden "v5.6 reply-dst timeout"  full --print-reply-dst -c 1 -t 100 192.0.2.9
     # c2b0542: JSON strings are escaped.
     golden "v5.6 -J escaped name"   full -J -c 1 -t 100 'bad"name.invalid' 127.0.0.1
 else

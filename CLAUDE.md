@@ -49,11 +49,20 @@ v5.4: 2025-08-19, v5.3: 2025-01-02).
 
 Two pins are maintained here:
 
-- **Ported-from commit**: `8163e2813ad381df3593eb2b53018971c7e530b8`
-  (fping develop, 2026-08-09) — how far develop has been *reviewed*. Advances
+- **Ported-from commit**: `6e3220e304655c9b826d104d4ed2e08f303ef716`
+  (fping develop, 2026-11-29; v5.6-rc1 + 2) — how far develop has been *reviewed*. Advances
   on every review round, even when nothing gets ported.
 - **Compatible-with release**: `v5.5` — the newest fping *release* whose CLI
   and output surface zfping fully implements.
+
+`scripts/fping-ref.sh dev` builds the Ported-from commit (its `DEV_COMMIT`
+must equal the pin above) for the golden suite's newer-than-release block;
+CI requires it (`FPING_REF_DEV=require`), locally it needs autotools.
+
+2026-12-02 (owner): fping 5.6-rc1's CLI/output changes were ported ahead of
+the final 5.6 (the rc froze their names). zig-fping releases only after
+fping 5.6 final: then build the tarball reference, re-run the golden suite,
+re-check the names, and bump Compatible-with to `v5.6`.
 
 ### Porting policy
 

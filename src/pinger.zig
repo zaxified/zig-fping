@@ -75,6 +75,11 @@ pub const Config = struct {
     /// Discard replies whose source address differs from the target
     /// (fping --check-source).
     check_source: bool = false,
+    /// Report the destination address of each reply in ReplyInfo.dst
+    /// (fping --print-reply-dst): IP_PKTINFO / IPV6_RECVPKTINFO, so it
+    /// works on unprivileged DGRAM sockets too, where fping prints
+    /// "unknown" for IPv4.
+    recv_dst: bool = false,
     socket_mode: Socket.Mode = .auto,
     /// Echo identifier of RAW sockets. `.pid` matches fping (the CLI uses
     /// it); embedders running several Pinger instances should pick
@@ -123,6 +128,9 @@ pub const ReplyInfo = struct {
     tos: ?u8 = null,
     /// ICMP Timestamp payload (icmp_timestamp mode only).
     ts: ?icmp.TsData = null,
+    /// Destination address the reply arrived with (Config.recv_dst only;
+    /// null when the kernel did not report it).
+    dst: ?Addr = null,
 };
 
 pub const Outcome = union(enum) {
@@ -449,6 +457,7 @@ pub const Pinger = struct {
             .oiface_index = oiface_index,
             .raw_ident = self.cfg.raw_ident,
             .recv_errors = self.cfg.icmp_errors_dgram,
+            .recv_dst = self.cfg.recv_dst,
         };
         if (need4 and self.sock4 == null) {
             var opts = base;
@@ -837,6 +846,11 @@ pub const Pinger = struct {
                     .size = @intCast(@min(icmp_len, std.math.maxInt(u16))),
                     .ttl = info.ttl,
                     .tos = info.tos,
+                    .dst = switch (info.dst) {
+                        .none => null,
+                        .v4 => |b| .{ .v4 = .{ .port = 0, .addr = std.mem.bytesToValue(u32, &b) } },
+                        .v6 => |b| .{ .v6 = .{ .port = 0, .flowinfo = 0, .addr = b, .scope_id = 0 } },
+                    },
                     .ts = r.ts,
                 };
 
@@ -1926,8 +1940,10 @@ test "engine: ttl, tos and the ICMP timestamp payload reach the reply callback" 
     std.mem.writeInt(u32, pkt[8..12], 111, .big);
     std.mem.writeInt(u32, pkt[12..16], 222, .big);
     std.mem.writeInt(u32, pkt[16..20], 333, .big);
-    p.handleReply(.v4, .{ .packet = &pkt, .ttl = 61, .tos = 0xb8 }, t0 + ms);
+    p.handleReply(.v4, .{ .packet = &pkt, .ttl = 61, .tos = 0xb8, .dst = .{ .v4 = .{ 127, 0, 0, 2 } } }, t0 + ms);
     const ri = rec.last_reply.?;
+    var dst_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("127.0.0.2", try std.fmt.bufPrint(&dst_buf, "{f}", .{ri.dst.?}));
     try std.testing.expectEqual(@as(?u8, 61), ri.ttl);
     try std.testing.expectEqual(@as(?u8, 0xb8), ri.tos);
     try std.testing.expectEqual(@as(u16, icmp.timestamp_msg_len), ri.size);

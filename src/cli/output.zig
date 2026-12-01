@@ -362,6 +362,10 @@ fn printRecvExt(ctx: *Ctx, r: fping.ReplyInfo, per_recv: bool) !void {
             if (opts.show_alive) "" else ",", ts.originate_ms, ts.receive_ms, ts.transmit_ms, local_ms,
         });
     }
+    // fping --print-reply-dst: after the timestamps, before TOS/TTL.
+    if (opts.print_reply_dst) {
+        if (r.dst) |d| try ctx.out.print(" (Reply-DST {f})", .{d}) else try ctx.out.writeAll(" (Reply-DST unknown)");
+    }
     if (opts.print_tos) {
         if (r.tos) |tos| try ctx.out.print(" (TOS {d})", .{tos}) else try ctx.out.writeAll(" (TOS unknown)");
     }
@@ -412,6 +416,9 @@ fn printRecvExtJson(ctx: *Ctx, r: fping.ReplyInfo) !void {
         try ctx.out.print(", \"timestamps\": {{\"originate\": {d}, \"receive\": {d}, \"transmit\": {d}, \"localreceive\": {d}}}", .{
             ts.originate_ms, ts.receive_ms, ts.transmit_ms, local_ms,
         });
+    }
+    if (opts.print_reply_dst) {
+        if (r.dst) |d| try ctx.out.print(", \"replyDst\": \"{f}\"", .{d}) else try ctx.out.writeAll(", \"replyDst\": \"unknown\"");
     }
     if (opts.print_tos) {
         if (r.tos) |tos| try ctx.out.print(", \"tos\": {d}", .{tos}) else try ctx.out.writeAll(", \"tos\": -1");

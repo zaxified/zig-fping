@@ -90,6 +90,9 @@ expect_grep "vcount table"         "127.0.0.1 : 0\."             "$Z" -C 2 -p 40
 expect_grep "json summary"         '"summary"'                   "$Z" -c 1 -J -q 127.0.0.1
 expect_grep "json resp"            '"resp"'                      "$Z" -c 1 -J 127.0.0.1
 expect_grep "print ttl"            "(TTL "                       "$Z" -c 1 --print-ttl 127.0.0.1
+expect_grep "reply dst v4"         "(Reply-DST 127.0.0.1)"       "$Z" -c 1 --print-reply-dst 127.0.0.1
+expect_grep "reply dst v6"         "(Reply-DST ::1)"             "$Z" -c 1 --print-reply-dst ::1
+expect_grep "reply dst json"       '"replyDst": "127.0.0.1"'     "$Z" -c 1 -J --print-reply-dst 127.0.0.1
 expect_grep "elapsed alive"        " is alive ("                 "$Z" -e 127.0.0.1
 expect_grep "stats block"          "ICMP Echos sent"             "$Z" -c 1 -s 127.0.0.1
 expect_grep "timeout line"         "timed out"                   "$Z" -c 1 -t 100 192.0.2.9

@@ -58,6 +58,7 @@ pub const Options = struct {
     fast_reachable: bool = false, // -X (implies reachable)
     print_tos: bool = false, // --print-tos
     print_ttl: bool = false, // --print-ttl
+    print_reply_dst: bool = false, // --print-reply-dst
     help: bool = false, // -h
     version: bool = false, // -v
 };
@@ -70,6 +71,9 @@ pub const Diagnostic = struct {
 pub const ParseError = error{
     UnknownOption,
     MissingValue,
+    /// `--flag=value` for a long option that takes no value (fping's
+    /// optparse: "option takes no arguments").
+    UnexpectedValue,
     InvalidValue,
     OutOfMemory,
 };
@@ -107,6 +111,14 @@ pub fn parse(gpa: std.mem.Allocator, args: []const []const u8, diag: *Diagnostic
             const eq = std.mem.findScalar(u8, body, '=');
             const name = if (eq) |e| body[0..e] else body;
             const inline_val = if (eq) |e| body[e + 1 ..] else null;
+            if (inline_val != null and !longTakesValue(name)) {
+                // optparse matches the name first: an unknown one is still
+                // "invalid option", a known flag "takes no arguments".
+                var scratch: Options = .{};
+                try applyLong(&scratch, name, "", diag);
+                diag.text = name;
+                return error.UnexpectedValue;
+            }
             var consumed_next = false;
             const val = inline_val orelse blk: {
                 if (longTakesValue(name)) {
@@ -327,6 +339,8 @@ fn applyLong(o: *Options, name: []const u8, val: []const u8, diag: *Diagnostic) 
         o.print_tos = true;
     } else if (std.mem.eql(u8, name, "print-ttl")) {
         o.print_ttl = true;
+    } else if (std.mem.eql(u8, name, "print-reply-dst")) {
+        o.print_reply_dst = true;
     } else if (std.mem.eql(u8, name, "help")) {
         o.help = true;
     } else {
@@ -400,6 +414,16 @@ test "long options with = and separate value" {
     try std.testing.expectEqual(@as(?u32, 2), r.opts.count);
     try std.testing.expectEqual(@as(u64, 100 * std.time.ns_per_ms), r.opts.period_ns);
     try std.testing.expect(r.opts.icmp_timestamp);
+}
+
+test "--print-reply-dst is a flag without short form or value" {
+    var diag: Diagnostic = .{};
+    var r = try parse(std.testing.allocator, &.{ "--print-reply-dst", "h" }, &diag);
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r.opts.print_reply_dst);
+    try std.testing.expectError(error.UnexpectedValue, parse(std.testing.allocator, &.{ "--print-reply-dst=1", "h" }, &diag));
+    try std.testing.expectEqualStrings("print-reply-dst", diag.text);
+    try std.testing.expectError(error.UnknownOption, parse(std.testing.allocator, &.{ "--no-such-flag=1", "h" }, &diag));
 }
 
 test "--frag is a flag without short form or value" {
