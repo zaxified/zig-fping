@@ -91,6 +91,13 @@ first one. Use together with
 .TP
 .BR \-M ", " \-\-dontfrag
 Set the Don't Fragment flag (path MTU discovery).
+Cannot be used together with
+.BR \-\-frag .
+.TP
+.B \-\-frag
+Allow fragmentation (disable path MTU discovery on the probe sockets).
+Cannot be used together with
+.BR \-M .
 .TP
 .BI \-O\  N \fR,\ \fB\-\-tos= N
 Set the type of service / traffic class on outgoing probes.
@@ -160,6 +167,8 @@ Show the elapsed (round-trip) time on returned packets.
 .BR \-J ", " \-\-json
 Output results in JSON format (requires
 .BR \-c ", " \-C " or " \-l ).
+Cannot be used together with
+.BR \-N ", " \-x " or " \-X .
 .TP
 .BR \-n ", " \-\-name
 Show targets by name: numeric targets are reverse-resolved, host names are
@@ -208,6 +217,14 @@ Show the received TOS / traffic class value.
 .TP
 .B \-\-print\-ttl
 Show the received TTL / hop limit value.
+.TP
+.B \-\-print\-reply\-dst
+Show the destination address of each received reply (only for replies,
+not for timeouts). zfping reads it from the kernel's packet info, so it is
+known on unprivileged IPv4 ping sockets too, where fping prints
+.IR unknown .
+NAT between zfping and the target can make it differ from the address the
+request was sent from.
 .TP
 .BR \-h ", " \-\-help
 Show usage information.
