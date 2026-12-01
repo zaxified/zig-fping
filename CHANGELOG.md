@@ -38,6 +38,22 @@ Behaviour fixes ported from upstream:
   stdout. The latter has existed since fping 5.5 and was missing; so was
   the flush of its stderr counterpart under `-J`.
 
+- A SIGQUIT snapshot appears as soon as the signal arrives, not with the
+  next probe outcome (up to `-p`/`-t` later), and under `-Q` it no longer
+  resets the interval counters (`24bf78f`). `-Q` reports are now printed
+  on schedule even while no probe resolves: the CLI drives the engine with
+  its own fping-style loop (`Pinger.prepare`/`step`/`pollFds`) instead of
+  `Pinger.run()`.
+
+New in fping 5.6:
+
+- `--frag`: allow fragmentation (`IP_PMTUDISC_DONT`/`IPV6_PMTUDISC_DONT`),
+  the opposite of `-M`; both together are an error (`40f852a`, `847bbe0`).
+  Library (breaking): `socket.Options.dont_fragment` and
+  `Config.dont_fragment` become `pmtu: Socket.Pmtu` (`.default`,
+  `.dont_fragment`, `.fragment`).
+- `-J` cannot be combined with `-N`, `-x` or `-X` (`ce9e1a9`).
+
 Also: the per-target `attempts`, `sent`, `recv` and `duplicates` counters
 saturate instead of overflowing (a `u32` wraps after ~72 minutes of
 `-l -p 0.001`; ReleaseSafe would panic). Library: `Pinger.last_send_ns` is

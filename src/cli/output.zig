@@ -92,9 +92,21 @@ fn outcomeImpl(ctx: *Ctx, id: fping.TargetId, probe: u16, outcome: fping.Outcome
             try ctx.err.flush();
         },
     }
+}
 
+/// The tail of fping's main_loop iteration, called by the CLI's run loop
+/// after every engine step (replies drained, timeouts fired, probes sent):
+/// first a pending SIGQUIT snapshot, then a due -Q report. Running it per
+/// wakeup rather than per probe outcome (fping 24bf78f) prints the snapshot
+/// as soon as the signal interrupts the wait, and -Q reports on time even
+/// while no probe resolves.
+pub fn afterStep(ctx: *Ctx) !void {
+    const opts = &ctx.opts;
     if (signals.snapshot_requested.swap(false, .monotonic)) {
-        if (opts.json) try printIntervalJson(ctx) else try printIntervalSplits(ctx);
+        // A snapshot resets the interval counters only when no -Q report
+        // owns them (fping 24bf78f: `reset_interval = (report_interval == 0)`).
+        const reset = opts.squiet_ns == null;
+        if (opts.json) try printIntervalJson(ctx, reset) else try printIntervalSplits(ctx, reset);
     }
 
     if (opts.squiet_ns) |interval| {
@@ -104,12 +116,17 @@ fn outcomeImpl(ctx: *Ctx, id: fping.TargetId, probe: u16, outcome: fping.Outcome
             if (opts.netdata) {
                 try printNetdata(ctx);
             } else if (opts.json) {
-                try printIntervalJson(ctx);
+                try printIntervalJson(ctx, true);
             } else {
-                try printIntervalSplits(ctx);
+                try printIntervalSplits(ctx, true);
             }
         }
     }
+}
+
+/// Monotonic time of the next -Q report, so the run loop wakes up for it.
+pub fn nextReportNs(ctx: *const Ctx) ?i64 {
+    return if (ctx.opts.squiet_ns != null) ctx.next_report_ns else null;
 }
 
 /// fping 3f73653: the "duplicate for" stderr line needs `!per_recv && !quiet`.
@@ -436,7 +453,7 @@ fn targetIdOf(ctx: *Ctx, st: *TargetState) fping.TargetId {
 
 // ---- Interval (-Q) reports -------------------------------------------------
 
-fn printIntervalSplits(ctx: *Ctx) !void {
+fn printIntervalSplits(ctx: *Ctx, reset: bool) !void {
     const now = realNowNs();
     const now_s = @divTrunc(now, std.time.ns_per_s);
     const local_s = now_s + ctx.tz.offsetAt(now_s);
@@ -462,12 +479,12 @@ fn printIntervalSplits(ctx: *Ctx) !void {
             try fmtMs(ctx.err, st.max_i);
         }
         try ctx.err.writeAll("\n");
-        if (!ctx.opts.cumulative) resetInterval(st);
+        if (reset and !ctx.opts.cumulative) resetInterval(st);
     }
     try ctx.err.flush();
 }
 
-fn printIntervalJson(ctx: *Ctx) !void {
+fn printIntervalJson(ctx: *Ctx, reset: bool) !void {
     const now_s = @divTrunc(realNowNs(), std.time.ns_per_s);
     for (ctx.states) |*st| {
         try ctx.out.print("{{\"intSum\": {{\"time\": {d},\"host\": ", .{now_s});
@@ -488,7 +505,7 @@ fn printIntervalJson(ctx: *Ctx) !void {
             try fmtMs(ctx.out, st.max_i);
         }
         try ctx.out.writeAll("}}\n");
-        if (!ctx.opts.cumulative) resetInterval(st);
+        if (reset and !ctx.opts.cumulative) resetInterval(st);
     }
     try ctx.out.flush();
 }

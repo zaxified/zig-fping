@@ -7,8 +7,8 @@ const linux = std.os.linux;
 const fping = @import("zig_fping");
 
 var global_pinger: ?*fping.Pinger = null;
-/// Set by SIGQUIT; the next processed probe outcome prints a status
-/// snapshot (fping's status_snapshot behaviour).
+/// Set by SIGQUIT; the run loop prints a status snapshot right after the
+/// interrupted wait (fping's status_snapshot; output.afterStep).
 pub var snapshot_requested: std.atomic.Value(bool) = .init(false);
 
 fn handleSigint(_: linux.SIG) callconv(.c) void {

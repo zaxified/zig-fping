@@ -98,7 +98,7 @@ pub const Config = struct {
     /// IP TOS / IPv6 traffic class (fping -O).
     tos: ?u8 = null,
     /// Set the Don't Fragment flag (fping -M).
-    dont_fragment: bool = false,
+    pmtu: Socket.Pmtu = .default,
     /// Routing mark (fping -k/--fwmark); requires CAP_NET_ADMIN.
     fwmark: ?u32 = null,
     /// Bind sockets to an interface (fping -I); requires CAP_NET_RAW.
@@ -443,7 +443,7 @@ pub const Pinger = struct {
             .recv_buf_size = self.cfg.recv_buf_size,
             .ttl = self.cfg.ttl,
             .tos = self.cfg.tos,
-            .dont_fragment = self.cfg.dont_fragment,
+            .pmtu = self.cfg.pmtu,
             .fwmark = self.cfg.fwmark,
             .iface = self.cfg.iface,
             .oiface_index = oiface_index,

@@ -59,6 +59,16 @@ pub const RawIdent = union(enum) {
     fixed: u16,
 };
 
+/// IP_MTU_DISCOVER / IPV6_MTU_DISCOVER mode requested on the socket.
+pub const Pmtu = enum {
+    /// Do not touch the socket option.
+    default,
+    /// fping -M: IP_PMTUDISC_DO (set the Don't Fragment flag).
+    dont_fragment,
+    /// fping --frag: IP_PMTUDISC_DONT (allow fragmentation, never set DF).
+    fragment,
+};
+
 pub const Options = struct {
     recv_buf_size: u32 = 1 << 20,
     /// Echo identifier of a RAW socket (ignored for DGRAM sockets).
@@ -67,8 +77,9 @@ pub const Options = struct {
     ttl: ?u8 = null,
     /// IP TOS / IPv6 traffic class (fping -O).
     tos: ?u8 = null,
-    /// Set the Don't Fragment flag (fping -M).
-    dont_fragment: bool = false,
+    /// Path MTU discovery mode (fping -M / --frag); `.default` leaves the
+    /// kernel setting alone. (Replaces the former `dont_fragment: bool`.)
+    pmtu: Pmtu = .default,
     /// Routing mark (fping -k/--fwmark); requires CAP_NET_ADMIN.
     fwmark: ?u32 = null,
     /// Bind to a specific interface (fping -I); requires CAP_NET_RAW.
@@ -223,16 +234,22 @@ pub fn open(family: Family, mode: Mode, opts: Options) OpenError!Socket {
             setOptInt(fd, linux.SOL.IP, linux.IP.RECVTOS, 1);
             if (opts.ttl) |v| setOptInt(fd, linux.SOL.IP, linux.IP.TTL, @as(u32, v));
             if (opts.tos) |v| setOptInt(fd, linux.SOL.IP, linux.IP.TOS, @as(u32, v));
-            if (opts.dont_fragment)
-                setOptInt(fd, linux.SOL.IP, linux.IP.MTU_DISCOVER, linux.IP.PMTUDISC_DO);
+            switch (opts.pmtu) {
+                .default => {},
+                .dont_fragment => setOptInt(fd, linux.SOL.IP, linux.IP.MTU_DISCOVER, linux.IP.PMTUDISC_DO),
+                .fragment => setOptInt(fd, linux.SOL.IP, linux.IP.MTU_DISCOVER, linux.IP.PMTUDISC_DONT),
+            }
         },
         .v6 => {
             setOptInt(fd, linux.SOL.IPV6, linux.IPV6.RECVHOPLIMIT, 1);
             setOptInt(fd, linux.SOL.IPV6, linux.IPV6.RECVTCLASS, 1);
             if (opts.ttl) |v| setOptInt(fd, linux.SOL.IPV6, linux.IPV6.UNICAST_HOPS, @as(u32, v));
             if (opts.tos) |v| setOptInt(fd, linux.SOL.IPV6, linux.IPV6.TCLASS, @as(u32, v));
-            if (opts.dont_fragment)
-                setOptInt(fd, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER, linux.IPV6.PMTUDISC_DO);
+            switch (opts.pmtu) {
+                .default => {},
+                .dont_fragment => setOptInt(fd, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER, linux.IPV6.PMTUDISC_DO),
+                .fragment => setOptInt(fd, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER, linux.IPV6.PMTUDISC_DONT),
+            }
         },
     }
 
@@ -272,6 +289,33 @@ pub fn open(family: Family, mode: Mode, opts: Options) OpenError!Socket {
     if (kind == .raw) self.ident = rawIdent(opts.raw_ident);
 
     return self;
+}
+
+fn getOptInt(fd: i32, level: i32, opt: u32) ?i32 {
+    var v: i32 = -1;
+    var len: linux.socklen_t = @sizeOf(i32);
+    const rc = linux.getsockopt(fd, level, opt, @ptrCast(&v), &len);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return v;
+}
+
+test "open applies IP_MTU_DISCOVER / IPV6_MTU_DISCOVER for -M and --frag" {
+    const modes = [_]struct { Pmtu, ?i32 }{
+        .{ .dont_fragment, linux.IP.PMTUDISC_DO },
+        .{ .fragment, linux.IP.PMTUDISC_DONT },
+    };
+    for (modes) |m| {
+        var s4 = open(.v4, .dgram, .{ .pmtu = m[0] }) catch return error.SkipZigTest;
+        defer s4.close();
+        const got4 = getOptInt(s4.fd, linux.SOL.IP, linux.IP.MTU_DISCOVER) orelse return error.SkipZigTest;
+        try std.testing.expectEqual(m[1].?, got4);
+        if (open(.v6, .dgram, .{ .pmtu = m[0] })) |s6v| {
+            var s6 = s6v;
+            defer s6.close();
+            const got6 = getOptInt(s6.fd, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER) orelse return error.SkipZigTest;
+            try std.testing.expectEqual(m[1].?, got6);
+        } else |_| {}
+    }
 }
 
 pub fn close(self: *Socket) void {

@@ -96,6 +96,30 @@ expect_grep "timeout line"         "timed out"                   "$Z" -c 1 -t 10
 expect_grep "stdin targets"        "ok-marker-127.0.0.1"         sh -c "printf '127.0.0.1\n' | $Z -a | sed s/^/ok-marker-/"
 expect_grep "loop interval report" "xmt/rcv/%loss"               timeout -s INT 1 "$Z" -l -p 150 -Q 0.3 127.0.0.1
 
+# SIGQUIT (fping 24bf78f, mirrors upstream ci/test-07): the signal interrupts
+# a long wait at once, and a snapshot under -Q leaves the interval counters
+# alone, so the snapshot's and the first report's xmt add up to more than
+# the final 13.
+start=$(date +%s%N)
+out=$(sh -c '"$1" -l -p 10000 -t 10000 127.0.0.1 & p=$!; sleep 0.5; kill -QUIT $p; sleep 0.3; kill -INT $p; wait $p' _ "$Z" 2>&1)
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+if [ "$elapsed_ms" -lt 4000 ] && echo "$out" | grep -q '^\[[0-9:]*\]$'; then
+    echo "ok: SIGQUIT/SIGINT interrupt a 10 s wait (${elapsed_ms} ms)"
+else
+    echo "FAIL: SIGQUIT/SIGINT interrupt a 10 s wait (${elapsed_ms} ms):"
+    echo "$out" | sed 's/^/    /'
+    fails=$((fails+1))
+fi
+out=$(sh -c '"$1" -c 13 -p 100 -t 1000 -Q 1 127.0.0.1 & p=$!; sleep 0.5; kill -QUIT $p; wait $p' _ "$Z" 2>&1)
+xmts=$(echo "$out" | sed -n 's|^127\.0\.0\.1 : xmt/rcv/%loss = \([0-9]*\)/.*|\1|p' | tr '\n' ' ')
+if echo "$xmts" | awk '{ exit !(NF == 3 && $1 >= 1 && $3 == 13 && $1 + $2 > $3) }'; then
+    echo "ok: SIGQUIT snapshot keeps the -Q counters ($xmts)"
+else
+    echo "FAIL: SIGQUIT snapshot keeps the -Q counters ($xmts):"
+    echo "$out" | sed 's/^/    /'
+    fails=$((fails+1))
+fi
+
 check "oiface lo"                  0 "$Z" --oiface lo 127.0.0.1
 check "oiface unknown exit 1"      1 "$Z" --oiface nonexistent0 127.0.0.1
 expect_grep "rdns via /etc/hosts"  "localhost"                   "$Z" -n -t 200 127.0.0.1

@@ -28,6 +28,7 @@ pub const Options = struct {
     loop: bool = false, // -l
     all_addrs: bool = false, // -m
     dont_frag: bool = false, // -M
+    frag: bool = false, // --frag
     tos: ?u8 = null, // -O
     period_ns: u64 = 1000 * std.time.ns_per_ms, // -p
     retries: u16 = 3, // -r
@@ -256,6 +257,8 @@ fn applyLong(o: *Options, name: []const u8, val: []const u8, diag: *Diagnostic) 
         o.all_addrs = true;
     } else if (std.mem.eql(u8, name, "dontfrag")) {
         o.dont_frag = true;
+    } else if (std.mem.eql(u8, name, "frag")) {
+        o.frag = true;
     } else if (std.mem.eql(u8, name, "tos")) {
         try applyShortValue(o, 'O', val, diag);
     } else if (std.mem.eql(u8, name, "period")) {
@@ -397,6 +400,15 @@ test "long options with = and separate value" {
     try std.testing.expectEqual(@as(?u32, 2), r.opts.count);
     try std.testing.expectEqual(@as(u64, 100 * std.time.ns_per_ms), r.opts.period_ns);
     try std.testing.expect(r.opts.icmp_timestamp);
+}
+
+test "--frag is a flag without short form or value" {
+    const gpa = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    var r = try parse(gpa, &.{ "--frag", "host" }, &diag);
+    defer r.deinit(gpa);
+    try std.testing.expect(r.opts.frag);
+    try std.testing.expect(!r.opts.dont_frag);
 }
 
 test "squiet with cumulative" {

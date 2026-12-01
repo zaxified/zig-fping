@@ -54,6 +54,7 @@ const usage_text =
     \\   -l, --loop         loop mode: send pings forever
     \\   -m, --all          use all IPs of provided hostnames (e.g. IPv4 and IPv6), use with -A
     \\   -M, --dontfrag     set the Don't Fragment flag
+    \\       --frag         set the Fragment flag
     \\   -O, --tos=N        set the type of service (tos) flag on the ICMP packets
     \\   -p, --period=MSEC  interval between ping packets to one target (in ms)
     \\                      (in loop and count modes, default: 1000 ms)
@@ -191,7 +192,7 @@ pub fn main(init: std.process.Init) !void {
         .check_source = opts.check_source,
         .ttl = if (opts.ttl) |t| @intCast(t) else null, // <= 255 (validate)
         .tos = opts.tos,
-        .dont_fragment = opts.dont_frag,
+        .pmtu = if (opts.dont_frag) .dont_fragment else if (opts.frag) .fragment else .default,
         .fwmark = opts.fwmark,
         .iface = opts.iface,
         .oiface = opts.oiface,
@@ -307,7 +308,44 @@ pub fn main(init: std.process.Init) !void {
     pinger.setResultCallback(&ctx, output.onOutcome);
     signals.installSignals(&pinger);
 
-    pinger.run() catch |e| switch (e) {
+    runEngine(&pinger, &ctx) catch |e| runFailed(err, opts, e);
+
+    // ---- Final reports ---------------------------------------------------
+    // Write errors here are almost always EPIPE (output piped into a closed
+    // reader, e.g. `zfping ... | head`); die quietly like fping's SIGPIPE.
+    stats.finish(&ctx) catch std.process.exit(0);
+}
+
+/// fping's main_loop on top of the engine's step API (Pinger.run() would
+/// only report back on probe outcomes): after every step a pending SIGQUIT
+/// snapshot and a due -Q report (output.afterStep), then a wait that also
+/// ends for the next -Q report, or early on a signal — ppoll() is never
+/// restarted after a handler, so SIGQUIT/SIGINT take effect at once (fping
+/// 24bf78f handles EINTR in select() for the same reason).
+fn runEngine(pinger: *fping.Pinger, ctx: *Ctx) !void {
+    try pinger.prepare();
+    while (true) {
+        const deadline = try pinger.step();
+        // SIGINT or -X: fping leaves main_loop before any further report.
+        if (pinger.stop_requested.load(.monotonic)) return;
+        // Write errors (EPIPE into a closed pipe) are ignored here as in
+        // the outcome callback; the final report decides how to exit.
+        output.afterStep(ctx) catch {};
+        var wake = deadline orelse return;
+        if (output.nextReportNs(ctx)) |r| wake = @min(wake, r);
+        const wait_ns: i64 = @max(wake - fping.monoNow(), 0);
+        var ts: std.os.linux.timespec = .{
+            .sec = @intCast(@divTrunc(wait_ns, std.time.ns_per_s)),
+            .nsec = @intCast(@mod(wait_ns, std.time.ns_per_s)),
+        };
+        var buf: [2]std.os.linux.pollfd = undefined;
+        const fds = pinger.pollFds(&buf);
+        _ = std.os.linux.ppoll(fds.ptr, fds.len, &ts, null);
+    }
+}
+
+fn runFailed(err: *Io.Writer, opts: options_mod.Options, e: anyerror) noreturn {
+    switch (e) {
         error.PermissionDenied => failInternal(err,
             \\cannot open ICMP socket: permission denied
             \\hint: allow unprivileged ping sockets:
@@ -319,12 +357,7 @@ pub fn main(init: std.process.Init) !void {
         error.InterfaceBind => failInternal(err, "cannot bind to interface (needs CAP_NET_RAW): {s}", .{opts.iface orelse "?"}),
         error.SourceAddressBind => failInternal(err, "cannot bind source address: {s}", .{opts.src_addr orelse "?"}),
         else => failInternal(err, "run failed: {s}", .{@errorName(e)}),
-    };
-
-    // ---- Final reports ---------------------------------------------------
-    // Write errors here are almost always EPIPE (output piped into a closed
-    // reader, e.g. `zfping ... | head`); die quietly like fping's SIGPIPE.
-    stats.finish(&ctx) catch std.process.exit(0);
+    }
 }
 
 fn validate(opts: options_mod.Options, err: *Io.Writer) void {
@@ -352,12 +385,15 @@ const OptionError = union(enum) {
     alive_and_unreach,
     oiface_and_iface,
     count_and_loop,
+    json_and_netdata,
+    json_and_reachable,
     json_mode,
     perhost_interval,
     data_size: u32,
     backoff: f32,
     timestamp_size,
     timestamp_ipv6,
+    dontfrag_and_frag,
 
     pub fn format(self: OptionError, w: *Io.Writer) Io.Writer.Error!void {
         switch (self) {
@@ -366,6 +402,8 @@ const OptionError = union(enum) {
             .alive_and_unreach => try w.writeAll("specify only one of a, u"),
             .oiface_and_iface => try w.writeAll("specify only --oiface or -I, --iface"),
             .count_and_loop => try w.writeAll("specify only one of c, l"),
+            .json_and_netdata => try w.writeAll("specify only one of -J, -N"),
+            .json_and_reachable => try w.writeAll("option -J, --json cannot be used with -x or -X"),
             .json_mode => try w.writeAll("option -J, --json requires -c, -C, or -l"),
             // fping prints (float)MIN_PERHOST_INTERVAL_MS with %g.
             .perhost_interval => try w.writeAll("-p must be >= 0.001"),
@@ -373,6 +411,7 @@ const OptionError = union(enum) {
             .backoff => |b| try w.print("backoff factor {d:.1} not valid, must be between 1.0 and 5.0", .{@as(f64, b)}),
             .timestamp_size => try w.writeAll("cannot change ICMP Timestamp size"),
             .timestamp_ipv6 => try w.writeAll("ICMP Timestamp is IPv4 only"),
+            .dontfrag_and_frag => try w.writeAll("--dontfrag (-M) and --frag cannot be used together"),
         }
     }
 };
@@ -388,6 +427,9 @@ fn checkOptions(opts: options_mod.Options) ?OptionError {
     // v5.5.
     if (opts.oiface != null and opts.iface != null) return .oiface_and_iface;
     if (opts.loop and opts.count != null) return .count_and_loop;
+    if (opts.json and opts.netdata) return .json_and_netdata;
+    // -x and -X both fill opts.reachable (fping's min_reachable).
+    if (opts.json and opts.reachable != null) return .json_and_reachable;
     if (opts.json and !(opts.count != null or opts.loop)) return .json_mode;
     // fping 3c88c13: the 0.001 ms minimum holds for root too.
     if (opts.period_ns < min_perhost_interval_ns) return .perhost_interval;
@@ -396,6 +438,7 @@ fn checkOptions(opts: options_mod.Options) ?OptionError {
     // float parse (options.parseStrictF).
     if (opts.backoff > max_backoff or opts.backoff < min_backoff) return .{ .backoff = opts.backoff };
     if (opts.icmp_timestamp and opts.size_set) return .timestamp_size;
+    if (opts.dont_frag and opts.frag) return .dontfrag_and_frag;
     // fping checks this while parsing, so upstream it only fires when -4/-6
     // precede --icmp-timestamp; we check it order-independently.
     if (opts.icmp_timestamp and opts.ipv6_only) return .timestamp_ipv6;
@@ -601,6 +644,11 @@ test "post-parse option checks mirror fping v5.5 messages" {
     try expectOptionError(&.{ "-B", "1", "h" }, null);
     try expectOptionError(&.{ "--icmp-timestamp", "-b", "12", "h" }, "cannot change ICMP Timestamp size");
     try expectOptionError(&.{ "--icmp-timestamp", "h" }, null);
+    try expectOptionError(&.{ "-M", "--frag", "h" }, "--dontfrag (-M) and --frag cannot be used together");
+    try expectOptionError(&.{ "--frag", "h" }, null);
+    try expectOptionError(&.{ "-J", "-N", "-c1", "h" }, "specify only one of -J, -N");
+    try expectOptionError(&.{ "-J", "-x", "1", "-c1", "h" }, "option -J, --json cannot be used with -x or -X");
+    try expectOptionError(&.{ "-J", "-X", "1", "-c1", "h" }, "option -J, --json cannot be used with -x or -X");
 }
 
 test {

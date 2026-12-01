@@ -337,6 +337,10 @@ if ref_ge 5 6; then
     golden "v5.6 -g v6 cross 64"    full -g 2001:db8:0:0:ffff:ffff:ffff:fffe 2001:db8:0:1::1 -r 0 -t 100 -u
     # 344fcdc: the outage keeps the sub-ms part of -p (3 x 1.5 ms = 4 ms).
     golden "v5.6 -o fractional -p"  full -o -c 3 -p 1.5 -t 50 192.0.2.9
+    # 40f852a/847bbe0: --frag (IP_PMTUDISC_DONT), exclusive with -M.
+    golden "v5.6 --frag"            full --frag -c 1 127.0.0.1
+    golden "v5.6 -M with --frag"    full -M --frag -c 1 127.0.0.1
+    golden "v5.6 --frag with -M"    full --frag -M -c 1 127.0.0.1
     # c2b0542: JSON strings are escaped.
     golden "v5.6 -J escaped name"   full -J -c 1 -t 100 'bad"name.invalid' 127.0.0.1
 else

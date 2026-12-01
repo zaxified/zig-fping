@@ -45,7 +45,7 @@ const long_flags = [_][]const u8{
     "ipv4",         "ipv6",           "generate",  "loop",      "all",     "dontfrag", "random",
     "check-source", "icmp-timestamp", "alive",     "addr",      "address", "rdns",     "timestamp",
     "elapsed",      "json",           "name",      "netdata",   "outage",  "quiet",    "stats",
-    "unreach",      "version",        "print-tos", "print-ttl", "help",    "bogus",
+    "unreach",      "version",        "print-tos", "print-ttl", "help",    "bogus",    "frag",
 };
 const long_values = [_][]const u8{
     "size",   "backoff",   "count",  "vcount",           "file",
