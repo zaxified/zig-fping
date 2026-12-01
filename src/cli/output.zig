@@ -14,6 +14,10 @@ const TargetState = context.TargetState;
 const fmtMs = context.fmtMs;
 const realNowNs = context.realNowNs;
 const printPaddedName = context.printPaddedName;
+const calcPct = context.calcPct;
+const calcLossPct = context.calcLossPct;
+const outageMs = context.outageMs;
+const writeJsonString = context.writeJsonString;
 
 // ---- Per-probe output -----------------------------------------------------
 
@@ -62,8 +66,9 @@ fn outcomeImpl(ctx: *Ctx, id: fping.TargetId, probe: u16, outcome: fping.Outcome
             if (ctx.per_recv) try printRecv(ctx, st, probe, r);
         },
         .duplicate => |r| {
-            // fping prints duplicates to stderr outside of per-recv mode.
-            if (!ctx.per_recv) {
+            // fping prints duplicates to stderr outside of per-recv mode and,
+            // since 3f73653, never under -q/-Q (`!per_recv_on && !quiet_on`).
+            if (duplicateLineShown(ctx.per_recv, opts.quiet)) {
                 try ctx.err.print("{s} : duplicate for [{d}], {d} bytes, ", .{ st.name, probe, r.size });
                 try fmtMs(ctx.err, r.rtt_ns);
                 try ctx.err.writeAll(" ms\n");
@@ -105,6 +110,18 @@ fn outcomeImpl(ctx: *Ctx, id: fping.TargetId, probe: u16, outcome: fping.Outcome
             }
         }
     }
+}
+
+/// fping 3f73653: the "duplicate for" stderr line needs `!per_recv && !quiet`.
+fn duplicateLineShown(per_recv: bool, quiet: bool) bool {
+    return !per_recv and !quiet;
+}
+
+test "duplicate line is suppressed by quiet and per-recv" {
+    try std.testing.expect(duplicateLineShown(false, false));
+    try std.testing.expect(!duplicateLineShown(false, true)); // -q / -Q
+    try std.testing.expect(!duplicateLineShown(true, false));
+    try std.testing.expect(!duplicateLineShown(true, true));
 }
 
 // ---- ICMP error warnings (fping decode_icmp_ipv4/ipv6) --------------------
@@ -344,12 +361,14 @@ fn printRecvExt(ctx: *Ctx, r: fping.ReplyInfo, per_recv: bool) !void {
 fn printRecv(ctx: *Ctx, st: *TargetState, probe: u16, r: fping.ReplyInfo) !void {
     const stats = ctx.pinger.stats(targetIdOf(ctx, st));
     const avg = stats.avgNs() orelse r.rtt_ns;
-    const loss = if (st.resolved > 0) ((st.resolved - st.recv_total) * 100) / st.resolved else 0;
+    const loss = calcLossPct(st.resolved, st.recv_total);
 
     if (ctx.opts.json) {
         try ctx.out.writeAll("{\"resp\": {");
         try printTimestamp(ctx, ctx.out);
-        try ctx.out.print("\"host\": \"{s}\", \"seq\": {d}, \"size\": {d}, \"rtt\": ", .{ st.name, probe, r.size });
+        try ctx.out.writeAll("\"host\": ");
+        try writeJsonString(ctx.out, st.name);
+        try ctx.out.print(", \"seq\": {d}, \"size\": {d}, \"rtt\": ", .{ probe, r.size });
         try fmtMs(ctx.out, r.rtt_ns);
         try printRecvExtJson(ctx, r);
         try ctx.out.writeAll("}}\n");
@@ -389,7 +408,9 @@ fn printTimeout(ctx: *Ctx, st: *TargetState, probe: u16) !void {
     if (ctx.opts.json) {
         try ctx.out.writeAll("{\"timeout\": {");
         try printTimestamp(ctx, ctx.out);
-        try ctx.out.print("\"host\": \"{s}\", \"seq\": {d}}}}}\n", .{ st.name, probe });
+        try ctx.out.writeAll("\"host\": ");
+        try writeJsonString(ctx.out, st.name);
+        try ctx.out.print(", \"seq\": {d}}}}}\n", .{probe});
         try ctx.out.flush();
         return;
     }
@@ -402,7 +423,7 @@ fn printTimeout(ctx: *Ctx, st: *TargetState, probe: u16) !void {
     } else {
         try ctx.out.writeAll("NaN");
     }
-    const loss = if (st.resolved > 0) ((st.resolved - st.recv_total) * 100) / st.resolved else 0;
+    const loss = calcLossPct(st.resolved, st.recv_total);
     try ctx.out.print(" avg, {d}% loss)\n", .{loss});
     try ctx.out.flush();
 }
@@ -426,10 +447,10 @@ fn printIntervalSplits(ctx: *Ctx) !void {
     for (ctx.states) |*st| {
         try printPaddedName(ctx, ctx.err, st.name);
         try ctx.err.writeAll(" :");
-        const loss = if (st.sent_i > 0) ((st.sent_i - st.recv_i) * 100) / st.sent_i else 0;
+        const loss = calcLossPct(st.sent_i, st.recv_i);
         try ctx.err.print(" xmt/rcv/%loss = {d}/{d}/{d}%", .{ st.sent_i, st.recv_i, loss });
         if (ctx.opts.outage) {
-            const outage_ms = @as(u64, st.sent_i - st.recv_i) * (ctx.opts.period_ns / std.time.ns_per_ms);
+            const outage_ms = outageMs(st.sent_i, st.recv_i, ctx.opts.period_ns);
             try ctx.err.print(", outage(ms) = {d}", .{outage_ms});
         }
         if (st.recv_i > 0) {
@@ -449,11 +470,13 @@ fn printIntervalSplits(ctx: *Ctx) !void {
 fn printIntervalJson(ctx: *Ctx) !void {
     const now_s = @divTrunc(realNowNs(), std.time.ns_per_s);
     for (ctx.states) |*st| {
-        try ctx.out.print("{{\"intSum\": {{\"time\": {d},\"host\": \"{s}\", ", .{ now_s, st.name });
-        const loss = if (st.sent_i > 0) ((st.sent_i - st.recv_i) * 100) / st.sent_i else 0;
+        try ctx.out.print("{{\"intSum\": {{\"time\": {d},\"host\": ", .{now_s});
+        try writeJsonString(ctx.out, st.name);
+        try ctx.out.writeAll(", ");
+        const loss = calcLossPct(st.sent_i, st.recv_i);
         try ctx.out.print("\"xmt\": {d}, \"rcv\": {d}, \"loss\": {d}", .{ st.sent_i, st.recv_i, loss });
         if (ctx.opts.outage) {
-            const outage_ms = @as(u64, st.sent_i - st.recv_i) * (ctx.opts.period_ns / std.time.ns_per_ms);
+            const outage_ms = outageMs(st.sent_i, st.recv_i, ctx.opts.period_ns);
             try ctx.out.print(", \"outage(ms)\": {d}", .{outage_ms});
         }
         if (st.recv_i > 0) {
@@ -489,7 +512,7 @@ fn printNetdata(ctx: *Ctx) !void {
             try ctx.out.print("CHART fping.{s}_quality '' 'FPing Quality' percentage '{s}' fping.quality area 110010 {d}\n", .{ st.netdata_id, st.name, interval_s });
             try ctx.out.writeAll("DIMENSION returned '' absolute 1 1\n");
         }
-        const quality = if (st.sent_i > 0) (st.recv_i * 100) / st.sent_i else 0;
+        const quality = calcPct(st.recv_i, st.sent_i);
         try ctx.out.print("BEGIN fping.{s}_quality\nSET returned = {d}\nEND\n", .{ st.netdata_id, quality });
 
         if (!ctx.netdata_charts_sent) {

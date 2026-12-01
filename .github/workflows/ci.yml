@@ -44,6 +44,21 @@ jobs:
       - name: Build reference fping 5.5
         run: sh scripts/fping-ref.sh
 
+      # The pinned upstream develop commit ("Ported-from commit"), built from
+      # git: no release tarball exists for it, so it needs autotools. The
+      # cache key covers the script, which pins the commit hash.
+      - name: Install autotools for the develop reference
+        run: sudo apt-get install -y autoconf automake
+
+      - name: Cache reference fping (develop)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache/fping-ref-dev-*
+          key: fping-ref-dev-${{ hashFiles('scripts/fping-ref.sh') }}
+
+      - name: Build reference fping (develop)
+        run: sh scripts/fping-ref.sh dev
+
       # Open ping_group_range so the embed-API unit test (opens an ICMP
       # socket against loopback) actually runs instead of self-skipping; the
       # runner otherwise denies unprivileged ICMP and `zig build test` reports
@@ -62,6 +77,8 @@ jobs:
       # and the golden-diff comparison against the reference fping.
       - name: Test pipeline
         run: sh scripts/test.sh
+        env:
+          FPING_REF_DEV: require
 
       # Cross-compile every other supported target in the same job so they all
       # share one coherent Zig cache, instead of a matrix that fought over a

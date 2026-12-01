@@ -17,6 +17,11 @@
 # distro fping (e.g. 5.1) is diffed as well when installed, so both the
 # oldest and the newest supported reference are covered. If 5.5 cannot be
 # built (no C compiler / network), the distro fping alone is used.
+#
+# The pinned upstream develop commit (scripts/fping-ref.sh dev) is diffed as
+# well when it can be built; that needs autoconf/automake, so locally it is
+# skipped without them. FPING_REF_DEV=require (set in CI) makes a failed dev
+# build fatal instead.
 
 set -eu
 
@@ -91,6 +96,14 @@ else
         # golden.sh itself skips (exit 0) without a reference; the gate must not.
         echo "error: no reference fping (fping 5.5 could not be built, none installed)" >&2
         exit 1
+    fi
+    if REFDEV=$(sh scripts/fping-ref.sh dev); then
+        sh test/golden.sh "$ZFPING_BIN" "$REFDEV"
+    elif [ "${FPING_REF_DEV:-}" = require ]; then
+        echo "error: the upstream develop reference could not be built" >&2
+        exit 1
+    else
+        echo "SKIP: golden-diff against upstream develop (reference not buildable here; CI runs it)"
     fi
 fi
 

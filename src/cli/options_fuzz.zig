@@ -54,9 +54,10 @@ const long_values = [_][]const u8{
     "squiet", "reachable", "oiface", "timestamp-format", "fast-reachable",
 };
 const value_pool = [_][]const u8{
-    "0",     "1",   "3",       "56",   "255",      "256",            "65535", "65536", "4294967295",   "4294967296",
-    "-1",    "1.5", "0.5",     "1e3",  "nan",      "inf",            "",      "abc",   "5,cumulative", "5,x",
-    "ctime", "iso", "rfc3339", "eth0", "10.0.0.1", "192.168.1.0/24", "-",
+    "0",          "1",    "3",       "56",   "255",      "256",            "65535", "65536", "4294967295",   "4294967296",
+    "-1",         "1.5",  "0.5",     "1e3",  "nan",      "inf",            "",      "abc",   "5,cumulative", "5,x",
+    "ctime",      "iso",  "rfc3339", "eth0", "10.0.0.1", "192.168.1.0/24", "-",     "-0",    "-0.0",         "2147483647",
+    "2147483648", "1e39",
 };
 const target_pool = [_][]const u8{ "host", "10.0.0.1", "::1", "example.test", "-", "-weird", "a b" };
 
@@ -195,7 +196,8 @@ fn checkArgv(gpa: std.mem.Allocator, args: []const []const u8, shape: Shape) !vo
 
     // What parse promises about its result (usage errors in fping).
     const o = r.opts;
-    if (o.count) |c| try std.testing.expect(c != 0);
+    if (o.count) |c| try std.testing.expect(c != 0 and c <= std.math.maxInt(i32)); // fping 3c88c13: INT_MAX cap
+    try std.testing.expect(o.backoff >= 0 and o.backoff <= std.math.floatMax(f32)); // strict float: no NaN/Inf/negative
     if (o.ttl) |t| try std.testing.expect(t != 0);
     if (o.reachable) |x| try std.testing.expect(x != 0);
     if (o.fast_reachable) try std.testing.expect(o.reachable != null);

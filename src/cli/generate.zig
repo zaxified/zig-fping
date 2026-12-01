@@ -16,8 +16,6 @@ pub const Error = error{
     ScopeMismatch,
     /// Scope id on an IPv4 address, or scope given after the prefix length.
     InvalidScope,
-    /// Range upper 64 bits differ (fping limits v6 ranges the same way).
-    RangeTooWide,
     OutOfMemory,
 };
 
@@ -61,8 +59,9 @@ fn appendV6(gpa: std.mem.Allocator, list: *std.ArrayList([]const u8), value: u12
 }
 
 fn rangeV4(gpa: std.mem.Allocator, list: *std.ArrayList([]const u8), start: u32, end: u32) Error!void {
-    if (end < start) return error.InvalidAddress;
-    if (@as(u64, end) - start + 1 > max_generate) return error.TooManyTargets;
+    // fping 8b2dafb: an end below the start generates nothing (no error).
+    if (end < start) return;
+    if (@as(u64, end) - start >= max_generate) return error.TooManyTargets;
     var cur = start;
     while (true) {
         try appendV4(gpa, list, cur);
@@ -72,8 +71,11 @@ fn rangeV4(gpa: std.mem.Allocator, list: *std.ArrayList([]const u8), start: u32,
 }
 
 fn rangeV6(gpa: std.mem.Allocator, list: *std.ArrayList([]const u8), start: u128, end: u128, scope: []const u8) Error!void {
-    if (end < start) return error.InvalidAddress;
-    if (end - start + 1 > max_generate) return error.TooManyTargets;
+    // fping 8b2dafb: an end below the start generates nothing (no error).
+    // The u128 distance also covers ranges that cross a 64-bit boundary, which
+    // fping accepts when small; `end - start` cannot overflow, `+ 1` could.
+    if (end < start) return;
+    if (end - start >= max_generate) return error.TooManyTargets;
     var cur = start;
     while (true) {
         try appendV6(gpa, list, cur, scope);
@@ -134,8 +136,6 @@ pub fn addRange(gpa: std.mem.Allocator, list: *std.ArrayList([]const u8), start:
         },
         .v6 => |sv| switch (e) {
             .v6 => |evv| {
-                // fping requires the upper 64 bits to match.
-                if ((sv >> 64) != (evv >> 64)) return error.RangeTooWide;
                 try rangeV6(gpa, list, sv, evv, start_scope);
             },
             .v4 => return error.MixedFamilies,
@@ -197,6 +197,56 @@ test "range v4 and limits" {
     try std.testing.expectEqualStrings("10.0.1.0", list.items[6]);
     try std.testing.expectError(error.MixedFamilies, addRange(gpa, &list, "10.0.0.1", "::1"));
     try std.testing.expectError(error.TooManyTargets, addRange(gpa, &list, "10.0.0.0", "10.2.0.1"));
+}
+
+test "range with end below start generates nothing and is not an error (fping 8b2dafb)" {
+    const gpa = std.testing.allocator;
+    var list: std.ArrayList([]const u8) = .empty;
+    defer freeList(gpa, &list);
+    try addRange(gpa, &list, "10.0.0.2", "10.0.0.1");
+    try addRange(gpa, &list, "2001:db8::2", "2001:db8::1");
+    try addRange(gpa, &list, "2001:db8:0:1::", "2001:db8::ffff:ffff:ffff:ffff");
+    try std.testing.expectEqual(@as(usize, 0), list.items.len);
+}
+
+test "v4 range at the top of the address space does not wrap" {
+    const gpa = std.testing.allocator;
+    var list: std.ArrayList([]const u8) = .empty;
+    defer freeList(gpa, &list);
+    try addRange(gpa, &list, "255.255.255.254", "255.255.255.255");
+    try std.testing.expectEqual(@as(usize, 2), list.items.len);
+    try std.testing.expectEqualStrings("255.255.255.254", list.items[0]);
+    try std.testing.expectEqualStrings("255.255.255.255", list.items[1]);
+}
+
+test "v4 range over the generate limit is too many and leaves the list untouched" {
+    const gpa = std.testing.allocator;
+    var list: std.ArrayList([]const u8) = .empty;
+    defer freeList(gpa, &list);
+    try std.testing.expectError(error.TooManyTargets, addRange(gpa, &list, "10.0.0.0", "10.2.0.0"));
+    try std.testing.expectEqual(@as(usize, 0), list.items.len);
+}
+
+test "v6 range crossing the 64-bit boundary is accepted when small" {
+    const gpa = std.testing.allocator;
+    var list: std.ArrayList([]const u8) = .empty;
+    defer freeList(gpa, &list);
+    try addRange(gpa, &list, "2001:db8::ffff:ffff:ffff:fffe", "2001:db8:0:1::1");
+    try std.testing.expectEqual(@as(usize, 4), list.items.len);
+    try std.testing.expectEqualStrings("2001:db8::ffff:ffff:ffff:fffe", list.items[0]);
+    try std.testing.expectEqualStrings("2001:db8::ffff:ffff:ffff:ffff", list.items[1]);
+    try std.testing.expectEqualStrings("2001:db8:0:1::", list.items[2]);
+    try std.testing.expectEqualStrings("2001:db8:0:1::1", list.items[3]);
+}
+
+test "v6 range over the generate limit is too many, across the boundary or not" {
+    const gpa = std.testing.allocator;
+    var list: std.ArrayList([]const u8) = .empty;
+    defer freeList(gpa, &list);
+    try std.testing.expectError(error.TooManyTargets, addRange(gpa, &list, "2001:db8::", "2001:db8:0:2::"));
+    try std.testing.expectError(error.TooManyTargets, addRange(gpa, &list, "2001:db8::ffff:ffff:fffe:0", "2001:db8:0:1::ffff"));
+    try std.testing.expectError(error.TooManyTargets, addRange(gpa, &list, "::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"));
+    try std.testing.expectEqual(@as(usize, 0), list.items.len);
 }
 
 test "v6 range and cidr carry scope suffix" {

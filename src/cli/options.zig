@@ -181,11 +181,13 @@ fn applyShortValue(o: *Options, c: u8, val: []const u8, diag: *Diagnostic) Parse
             o.size = std.fmt.parseInt(u32, val, 10) catch return error.InvalidValue;
             o.size_set = true;
         },
-        'B' => o.backoff = std.fmt.parseFloat(f32, val) catch return error.InvalidValue,
-        // fping rejects a zero count/threshold with usage(1).
-        'c' => o.count = try parseNonZero(val),
+        // fping: (float)strtod_strict(arg, FLT_MAX).
+        'B' => o.backoff = @floatCast(try parseStrictF(val, std.math.floatMax(f32))),
+        // fping rejects a zero count/threshold with usage(1), and (3c88c13)
+        // a count above INT_MAX.
+        'c' => o.count = try parseCount(val),
         'C' => {
-            o.count = try parseNonZero(val);
+            o.count = try parseCount(val);
             o.report_all_rtts = true;
         },
         'f' => o.file = val,
@@ -335,12 +337,30 @@ fn parseNonZero(val: []const u8) ParseError!u32 {
     return n;
 }
 
+/// fping 3c88c13 strtod_strict(): usage(1) for a leading '-' (so "-0" and
+/// "-nan" too), NaN, Inf, and anything above `max`. (Leading whitespace,
+/// which strtod would skip, is rejected here as an invalid number.)
+fn parseStrictF(val: []const u8, max: f64) ParseError!f64 {
+    if (val.len > 0 and val[0] == '-') return error.InvalidValue;
+    const v = std.fmt.parseFloat(f64, val) catch return error.InvalidValue;
+    // Negated comparison also rejects NaN.
+    if (!(v >= 0.0 and v <= max)) return error.InvalidValue;
+    return v;
+}
+
+/// -c/-C: non-zero and at most INT_MAX (fping 3c88c13).
+fn parseCount(val: []const u8) ParseError!u32 {
+    const n = try parseNonZero(val);
+    if (n > std.math.maxInt(i32)) return error.InvalidValue;
+    return n;
+}
+
+/// Milliseconds option (-i, -p, -t, --seqmap-timeout) as nanoseconds.
+/// zig-fping divergence: the cap is 1e9 ms (fping's MAX_OPT_TIME_VAL_MS is
+/// INT64_MAX/2e6 ms); nothing sensible needs more, and it keeps every
+/// downstream ns computation far from overflow.
 fn parseMs(val: []const u8) ParseError!u64 {
-    const ms = std.fmt.parseFloat(f64, val) catch return error.InvalidValue;
-    // NaN passes both range checks and would make @intFromFloat panic.
-    // fping's strtod_strict accepts "nan" and converts it with undefined
-    // behaviour; rejecting it as a usage error is the defined equivalent.
-    if (std.math.isNan(ms) or ms < 0 or ms > 1e9) return error.InvalidValue;
+    const ms = try parseStrictF(val, 1e9);
     return @intFromFloat(ms * std.time.ns_per_ms);
 }
 
@@ -415,6 +435,38 @@ test "double dash ends options" {
     defer r.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 1), r.targets.items.len);
     try std.testing.expectEqualStrings("-weird-name", r.targets.items[0]);
+}
+
+test "strict float options reject minus zero, Inf and NaN like fping 3c88c13" {
+    const gpa = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    for ([_][]const u8{ "-i", "-p", "-t", "-B" }) |opt| {
+        for ([_][]const u8{ "-0", "-0.0", "-1", "inf", "-inf", "Infinity", "nan", "-nan", "1e999" }) |v| {
+            try std.testing.expectError(error.InvalidValue, parse(gpa, &.{ opt, v, "h" }, &diag));
+        }
+    }
+    try std.testing.expectError(error.InvalidValue, parse(gpa, &.{ "--seqmap-timeout=-0", "h" }, &diag));
+    try std.testing.expectError(error.InvalidValue, parse(gpa, &.{ "--seqmap-timeout", "inf", "h" }, &diag));
+    // -B is capped at FLT_MAX; 1e39 overflows a float.
+    try std.testing.expectError(error.InvalidValue, parse(gpa, &.{ "-B", "1e39", "h" }, &diag));
+    var r = try parse(gpa, &.{ "-B", "2.5", "-p", "0", "-i", "0", "-t", "0", "h" }, &diag);
+    defer r.deinit(gpa);
+    try std.testing.expectEqual(@as(f32, 2.5), r.opts.backoff);
+    try std.testing.expectEqual(@as(u64, 0), r.opts.period_ns);
+    try std.testing.expectEqual(@as(?u64, 0), r.opts.timeout_ns);
+}
+
+test "-c and -C above INT_MAX are usage errors" {
+    const gpa = std.testing.allocator;
+    var diag: Diagnostic = .{};
+    for ([_][]const u8{ "-c", "-C", "--count", "--vcount" }) |opt| {
+        try std.testing.expectError(error.InvalidValue, parse(gpa, &.{ opt, "2147483648", "h" }, &diag));
+        try std.testing.expectError(error.InvalidValue, parse(gpa, &.{ opt, "4294967295", "h" }, &diag));
+        try std.testing.expectError(error.InvalidValue, parse(gpa, &.{ opt, "0", "h" }, &diag));
+    }
+    var r = try parse(gpa, &.{ "-c", "2147483647", "h" }, &diag);
+    defer r.deinit(gpa);
+    try std.testing.expectEqual(@as(?u32, 2147483647), r.opts.count);
 }
 
 test "NaN timing values are usage errors, not panics" {

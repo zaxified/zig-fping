@@ -163,7 +163,10 @@ pub fn main(init: std.process.Init) !void {
         // fping reads targets from stdin when none are given.
         try readTargetFile(arena, init.io, &raw_targets, "-", err);
     }
-    if (raw_targets.items.len == 0) usageError(err);
+    // fping (`if (!num_hosts) exit(num_noaddress ? 2 : 1)`): an empty target
+    // list (-g with end < start, an empty or comment-only file or stdin) exits
+    // silently with 1; nothing has been looked up yet, so never 2 here.
+    if (raw_targets.items.len == 0) std.process.exit(exit_usage);
 
     // ---- Engine configuration ------------------------------------------
     const count_mode = opts.count != null;
@@ -220,11 +223,16 @@ pub fn main(init: std.process.Init) !void {
             // fping warns via print_warning (stderr, suppressed by -q) with
             // the gai_strerror text; map std lookup errors onto those.
             if (!opts.quiet) {
-                const reason: []const u8 = switch (e) {
-                    error.UnknownHostName, error.NoAddressReturned => "Name or service not known",
-                    else => "Temporary failure in name resolution",
-                };
-                err.print("{s}: {s}\n", .{ name, reason }) catch {};
+                err.print("{s}: {s}\n", .{ name, gaiReason(e) }) catch {};
+                // Flushed here: under -J nothing else may flush stderr, and
+                // fping's line precedes the JSON warning on stdout.
+                err.flush() catch {};
+            }
+            // fping (c2b0542): under -J also a JSON warning on stdout, after
+            // the stderr line and regardless of -q.
+            if (opts.json) {
+                context.writeJsonWarning(out, name, gaiReason(e)) catch {};
+                out.flush() catch {};
             }
             num_noaddress += 1;
             continue;
@@ -320,7 +328,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn validate(opts: options_mod.Options, err: *Io.Writer) void {
-    if (checkOptions(opts, std.os.linux.getuid() == 0)) |msg| {
+    if (checkOptions(opts)) |msg| {
         err.print("{s}: {f}\n", .{ prog, msg }) catch {};
         err.flush() catch {};
         std.process.exit(exit_usage);
@@ -371,7 +379,7 @@ const OptionError = union(enum) {
 
 /// fping's inline post-parse checks (fping.c main(), v5.5), in fping's
 /// order. Messages go to stderr as "<prog>: <message>" with exit 1.
-fn checkOptions(opts: options_mod.Options, is_root: bool) ?OptionError {
+fn checkOptions(opts: options_mod.Options) ?OptionError {
     // fping rejects -4 together with -6 while parsing, i.e. first.
     if (opts.ipv4_only and opts.ipv6_only) return .both_families;
     if (opts.ttl) |t| if (t > 255) return .{ .ttl_range = t };
@@ -381,10 +389,11 @@ fn checkOptions(opts: options_mod.Options, is_root: bool) ?OptionError {
     if (opts.oiface != null and opts.iface != null) return .oiface_and_iface;
     if (opts.loop and opts.count != null) return .count_and_loop;
     if (opts.json and !(opts.count != null or opts.loop)) return .json_mode;
-    if (opts.period_ns < min_perhost_interval_ns and !is_root) return .perhost_interval;
+    // fping 3c88c13: the 0.001 ms minimum holds for root too.
+    if (opts.period_ns < min_perhost_interval_ns) return .perhost_interval;
     if (opts.size > max_ping_data) return .{ .data_size = opts.size };
-    // NaN fails both comparisons and passes, exactly like fping's check;
-    // the engine's backoff() then leaves the timeout unchanged.
+    // NaN, Inf and negative values never get here: -B goes through the strict
+    // float parse (options.parseStrictF).
     if (opts.backoff > max_backoff or opts.backoff < min_backoff) return .{ .backoff = opts.backoff };
     if (opts.icmp_timestamp and opts.size_set) return .timestamp_size;
     // fping checks this while parsing, so upstream it only fires when -4/-6
@@ -406,7 +415,7 @@ fn usageError(err: *Io.Writer) noreturn {
 /// message (add_addr_range_ipv4/ipv6) and everything else through usage(1).
 fn generateFail(err: *Io.Writer, e: generate.Error) noreturn {
     switch (e) {
-        error.TooManyTargets, error.RangeTooWide => failUsage(err, "-g parameter generates too many addresses", .{}),
+        error.TooManyTargets => failUsage(err, "-g parameter generates too many addresses", .{}),
         else => usageError(err),
     }
 }
@@ -503,6 +512,14 @@ test "collectAddresses drains more results than the queue holds" {
     try std.testing.expectEqual(@as(u8, 63), std.mem.asBytes(&out[63].v4.addr)[3]);
 }
 
+/// gai_strerror text for a failed lookup (std lookup errors mapped onto it).
+fn gaiReason(e: anyerror) []const u8 {
+    return switch (e) {
+        error.UnknownHostName, error.NoAddressReturned => "Name or service not known",
+        else => "Temporary failure in name resolution",
+    };
+}
+
 fn resolveTarget(
     io: Io,
     name: []const u8,
@@ -553,11 +570,11 @@ fn resolveTarget(
     return if (all) out_buf[0..n] else out_buf[0..1];
 }
 
-fn expectOptionError(args: []const []const u8, is_root: bool, expected: ?[]const u8) !void {
+fn expectOptionError(args: []const []const u8, expected: ?[]const u8) !void {
     var diag: options_mod.Diagnostic = .{};
     var r = try options_mod.parse(std.testing.allocator, args, &diag);
     defer r.deinit(std.testing.allocator);
-    const got = checkOptions(r.opts, is_root);
+    const got = checkOptions(r.opts);
     if (expected) |text| {
         var buf: [128]u8 = undefined;
         var w: Io.Writer = .fixed(&buf);
@@ -569,20 +586,21 @@ fn expectOptionError(args: []const []const u8, is_root: bool, expected: ?[]const
 }
 
 test "post-parse option checks mirror fping v5.5 messages" {
-    try expectOptionError(&.{ "-c1", "h" }, false, null);
-    try expectOptionError(&.{ "-H", "255", "-b", "65507", "-B", "5", "h" }, false, null);
-    try expectOptionError(&.{ "-H", "300", "h" }, false, "ttl 300 out of range");
-    try expectOptionError(&.{ "-a", "-u", "h" }, false, "specify only one of a, u");
-    try expectOptionError(&.{ "-I", "lo", "--oiface=lo", "h" }, false, "specify only --oiface or -I, --iface");
-    try expectOptionError(&.{ "-p", "0", "h" }, false, "-p must be >= 0.001");
-    try expectOptionError(&.{ "-p", "0", "h" }, true, null);
-    try expectOptionError(&.{ "-p", "0.001", "h" }, false, null);
-    try expectOptionError(&.{ "-b", "65508", "h" }, false, "data size 65508 not valid, must not be larger than 65507");
-    try expectOptionError(&.{ "-B", "6", "h" }, false, "backoff factor 6.0 not valid, must be between 1.0 and 5.0");
-    try expectOptionError(&.{ "-B", "0.5", "h" }, false, "backoff factor 0.5 not valid, must be between 1.0 and 5.0");
-    try expectOptionError(&.{ "-B", "nan", "h" }, false, null);
-    try expectOptionError(&.{ "--icmp-timestamp", "-b", "12", "h" }, false, "cannot change ICMP Timestamp size");
-    try expectOptionError(&.{ "--icmp-timestamp", "h" }, false, null);
+    try expectOptionError(&.{ "-c1", "h" }, null);
+    try expectOptionError(&.{ "-H", "255", "-b", "65507", "-B", "5", "h" }, null);
+    try expectOptionError(&.{ "-H", "300", "h" }, "ttl 300 out of range");
+    try expectOptionError(&.{ "-a", "-u", "h" }, "specify only one of a, u");
+    try expectOptionError(&.{ "-I", "lo", "--oiface=lo", "h" }, "specify only --oiface or -I, --iface");
+    try expectOptionError(&.{ "-p", "0", "h" }, "-p must be >= 0.001");
+    // fping 3c88c13: root gets no exemption from the -p minimum any more.
+    try expectOptionError(&.{ "-p", "0.0009", "h" }, "-p must be >= 0.001");
+    try expectOptionError(&.{ "-p", "0.001", "h" }, null);
+    try expectOptionError(&.{ "-b", "65508", "h" }, "data size 65508 not valid, must not be larger than 65507");
+    try expectOptionError(&.{ "-B", "6", "h" }, "backoff factor 6.0 not valid, must be between 1.0 and 5.0");
+    try expectOptionError(&.{ "-B", "0.5", "h" }, "backoff factor 0.5 not valid, must be between 1.0 and 5.0");
+    try expectOptionError(&.{ "-B", "1", "h" }, null);
+    try expectOptionError(&.{ "--icmp-timestamp", "-b", "12", "h" }, "cannot change ICMP Timestamp size");
+    try expectOptionError(&.{ "--icmp-timestamp", "h" }, null);
 }
 
 test {

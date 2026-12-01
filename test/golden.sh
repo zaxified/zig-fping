@@ -256,10 +256,8 @@ if ref_ge 5 5; then
     # The userns maps us to uid 0, so fping's "non-root may not use -p/-i
     # below the minimum" check cannot trigger here (a nested non-root userns
     # cannot open ICMP sockets); this only checks that root may go lower.
-    # Without -t, fping autotunes the timeout to the period (0 ms), so the
-    # probe times out even though the loopback reply is already queued.
-    golden "v5.5 -p 0 -c 1 autotune" full -p 0 -c 1 127.0.0.1
-    golden "v5.5 -p 0 as root"      full -p 0 -t 200 -c 1 127.0.0.1
+    # (-p 0 as root was accepted up to 5.5; 5.6 rejects it — see the v5.6
+    # block. zfping follows 5.6, so the 5.5 scenario is gone.)
     golden "v5.5 -i 0 as root"      full -i 0 -c 1 127.0.0.1
     # -g beyond MAX_GENERATE: "<prog>: -g parameter generates too many
     # addresses", exit 1 (not a usage dump).
@@ -310,8 +308,39 @@ if ref_ge 5 5; then
     golden "v5.5 -J without count"  full -J 127.0.0.1
     golden_loop "v5.5 -J loop"             2.5 -J -l -p 700 127.0.0.1
     golden_loop "v5.5 -Q cumulative"       2.5 -l -p 700 -Q 1,cumulative 127.0.0.1
+    # Unresolvable target under -J: also a {"warning": ...} line on stdout.
+    golden "v5.5 -J unknown host"   full -J -c 1 -t 100 nonexistent.invalid.zzz 127.0.0.1
 else
     echo "SKIP: v5.5 scenarios (reference is ${ref_ver:-unknown}, need >= 5 5)"
+fi
+
+# ---- v5.6 scenarios: behaviour changed or added in fping 5.6 ---------------
+# Run against the pinned upstream develop reference (scripts/fping-ref.sh dev)
+# until 5.6 is released.
+if ref_ge 5 6; then
+    # 3c88c13: -p below 0.001 ms is rejected for root too; strict numbers.
+    golden "v5.6 -p 0 as root"      full -p 0 -c 1 127.0.0.1
+    golden "v5.6 -p 0.0009"         full -p 0.0009 -c 1 127.0.0.1
+    golden "v5.6 -p 0.001"          full -p 0.001 -t 200 -c 1 127.0.0.1
+    golden "v5.6 -i minus zero"     rc   -i -0 -c 1 127.0.0.1
+    golden "v5.6 -t nan"            rc   -t nan -c 1 127.0.0.1
+    golden "v5.6 -B inf"            rc   -B inf 127.0.0.1
+    golden "v5.6 -c above INT_MAX"  rc   -c 2147483648 127.0.0.1
+    # ce9e1a9: -J cannot be combined with -N, -x or -X.
+    golden "v5.6 -J with -N"        full -J -N -c 1 127.0.0.1
+    golden "v5.6 -J with -x"        full -J -x 1 -c 1 127.0.0.1
+    golden "v5.6 -J with -X"        full -J -X 1 -c 1 127.0.0.1
+    # 8b2dafb: -g with end < start generates nothing (silent exit 1); small
+    # IPv6 ranges may cross a 64-bit boundary.
+    golden "v5.6 -g end < start"    full -g 10.0.0.5 10.0.0.1
+    golden "v5.6 -g v6 end < start" full -g 2001:db8::5 2001:db8::1
+    golden "v5.6 -g v6 cross 64"    full -g 2001:db8:0:0:ffff:ffff:ffff:fffe 2001:db8:0:1::1 -r 0 -t 100 -u
+    # 344fcdc: the outage keeps the sub-ms part of -p (3 x 1.5 ms = 4 ms).
+    golden "v5.6 -o fractional -p"  full -o -c 3 -p 1.5 -t 50 192.0.2.9
+    # c2b0542: JSON strings are escaped.
+    golden "v5.6 -J escaped name"   full -J -c 1 -t 100 'bad"name.invalid' 127.0.0.1
+else
+    echo "SKIP: v5.6 scenarios (reference is ${ref_ver:-unknown}, need >= 5 6)"
 fi
 
 if [ "$fails" != 0 ]; then

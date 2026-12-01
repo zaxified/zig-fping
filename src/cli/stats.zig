@@ -12,6 +12,9 @@ const Ctx = context.Ctx;
 const fmtMs = context.fmtMs;
 const realNowNs = context.realNowNs;
 const printPaddedName = context.printPaddedName;
+const calcLossPct = context.calcLossPct;
+const outageMs = context.outageMs;
+const writeJsonString = context.writeJsonString;
 const exit_unreachable = context.exit_unreachable;
 const exit_noaddress = context.exit_noaddress;
 
@@ -80,10 +83,10 @@ fn printPerSystem(ctx: *Ctx) !void {
             continue;
         }
 
-        const loss = if (stats.sent > 0) ((stats.sent - stats.recv) * 100) / stats.sent else 0;
+        const loss = calcLossPct(stats.sent, stats.recv);
         try ctx.err.print(" xmt/rcv/%loss = {d}/{d}/{d}%", .{ stats.sent, stats.recv, loss });
         if (ctx.opts.outage) {
-            const outage_ms = @as(u64, stats.lost()) * (ctx.opts.period_ns / std.time.ns_per_ms);
+            const outage_ms = outageMs(stats.sent, stats.recv, ctx.opts.period_ns);
             try ctx.err.print(", outage(ms) = {d}", .{outage_ms});
         }
         if (stats.recv > 0) {
@@ -106,7 +109,9 @@ fn printPerSystemJson(ctx: *Ctx) !void {
         const stats = ctx.pinger.stats(id);
 
         if (ctx.opts.report_all_rtts) {
-            try ctx.out.print("{{\"vSum\": {{\"host\": \"{s}\", \"values\": [", .{st.name});
+            try ctx.out.writeAll("{\"vSum\": {\"host\": ");
+            try writeJsonString(ctx.out, st.name);
+            try ctx.out.writeAll(", \"values\": [");
             for (st.vcount_rtts, 0..) |maybe_rtt, j| {
                 if (j > 0) try ctx.out.writeAll(", ");
                 if (maybe_rtt) |rtt| try fmtMs(ctx.out, rtt) else try ctx.out.writeAll("null");
@@ -115,11 +120,13 @@ fn printPerSystemJson(ctx: *Ctx) !void {
             continue;
         }
 
-        try ctx.out.print("{{\"summary\": {{\"host\": \"{s}\", ", .{st.name});
-        const loss = if (stats.sent > 0) ((stats.sent - stats.recv) * 100) / stats.sent else 0;
+        try ctx.out.writeAll("{\"summary\": {\"host\": ");
+        try writeJsonString(ctx.out, st.name);
+        try ctx.out.writeAll(", ");
+        const loss = calcLossPct(stats.sent, stats.recv);
         try ctx.out.print("\"xmt\": {d}, \"rcv\": {d}, \"loss\": {d}", .{ stats.sent, stats.recv, loss });
         if (ctx.opts.outage) {
-            const outage_ms = @as(u64, stats.lost()) * (ctx.opts.period_ns / std.time.ns_per_ms);
+            const outage_ms = outageMs(stats.sent, stats.recv, ctx.opts.period_ns);
             try ctx.out.print(", \"outage(ms)\": {d}", .{outage_ms});
         }
         if (stats.recv > 0) {

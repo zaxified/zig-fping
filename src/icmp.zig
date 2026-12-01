@@ -149,6 +149,8 @@ pub fn parseV4(packet: []const u8, strip_ip_header: bool) Reply {
             if (quoted.len < 20) return .ignored;
             const qihl: usize = @as(usize, quoted[0] & 0x0f) * 4;
             if (qihl < 20 or quoted.len < qihl + echo_header_len) return .ignored;
+            // fping 8320a6e: the quoted datagram must itself be ICMP (ip_p == IPPROTO_ICMP).
+            if (quoted[9] != 1) return .ignored;
             const orig = quoted[qihl..];
             if (orig[0] != v4.echo_request and orig[0] != v4.timestamp_request) return .ignored;
             return .{ .icmp_error = .{
@@ -257,6 +259,7 @@ test "icmp v4 dest unreachable quoting our echo" {
     pkt[0] = v4.dest_unreachable;
     pkt[1] = 1; // host unreachable
     pkt[8] = 0x45; // quoted IP header
+    pkt[8 + 9] = 1; // quoted protocol: ICMP
     const orig = pkt[8 + 20 ..];
     orig[0] = v4.echo_request;
     std.mem.writeInt(u16, orig[4..6], 0x1234, .big);
@@ -265,6 +268,18 @@ test "icmp v4 dest unreachable quoting our echo" {
     try std.testing.expectEqual(ErrorKind.dest_unreachable, parsed.icmp_error.kind);
     try std.testing.expectEqual(@as(u16, 0x1234), parsed.icmp_error.orig_ident);
     try std.testing.expectEqual(@as(u16, 77), parsed.icmp_error.orig_seq);
+}
+
+test "icmp v4 error quoting a non-ICMP datagram is ignored even when it looks like our echo" {
+    var pkt: [echo_header_len + 20 + echo_header_len]u8 = @splat(0);
+    pkt[0] = v4.dest_unreachable;
+    pkt[1] = 1;
+    pkt[8] = 0x45;
+    pkt[8 + 9] = 17; // UDP
+    pkt[8 + 20] = v4.echo_request; // the UDP source port happens to look like type 8
+    try std.testing.expectEqual(Reply.ignored, parseV4(&pkt, false));
+    pkt[8 + 9] = 1;
+    try std.testing.expectEqual(ErrorKind.dest_unreachable, parseV4(&pkt, false).icmp_error.kind);
 }
 
 test "echo reply v6" {
@@ -329,13 +344,14 @@ const parser_seeds = [_][]const u8{
     fuzz_driver.seedHex("080065D895550001DBDE6D6A00000000F2B4020000000000101112131415161718191A1B1C1D1E1F202122232425262728292A2B2C2D2E2F3031323334353637"), // v4 echo request: ignored
     fuzz_driver.seedHex("45000054A9E100004001D2C57F0000017F000001" ++ "00006DD895550001DBDE6D6A00000000F2B4020000000000101112131415161718191A1B1C1D1E1F202122232425262728292A2B2C2D2E2F3031323334353637"), // the reply behind its IPv4 header: the SOCK_RAW path
     fuzz_driver.seedHex("03033D3A0000000045000021875740004011B5727F0000017F000001E1829C3F000DFE2068656C6C6F"), // v4 port-unreachable quoting UDP: not ours
-    fuzz_driver.seedHex("03019D7D00000000" ++ "45" ++ fuzz_driver.rep("00", 19) ++ "080000001234004D"), // v4 host-unreachable quoting OUR echo request
-    fuzz_driver.seedHex("0B00A26800000000" ++ "45" ++ fuzz_driver.rep("00", 19) ++ "0D00000000550042"), // v4 time-exceeded quoting our TIMESTAMP request
-    fuzz_driver.seedHex("45000054A9E100004001D2C57F0000017F000001" ++ "03019D7D00000000" ++ "45" ++ fuzz_driver.rep("00", 19) ++ "080000001234004D"), // the host-unreachable behind its IPv4 header: the SOCK_RAW error path
+    fuzz_driver.seedHex("03019D7D00000000" ++ "45" ++ fuzz_driver.rep("00", 8) ++ "01" ++ fuzz_driver.rep("00", 10) ++ "080000001234004D"), // v4 host-unreachable quoting OUR echo request
+    fuzz_driver.seedHex("0B00A26800000000" ++ "45" ++ fuzz_driver.rep("00", 8) ++ "01" ++ fuzz_driver.rep("00", 10) ++ "0D00000000550042"), // v4 time-exceeded quoting our TIMESTAMP request
+    fuzz_driver.seedHex("45000054A9E100004001D2C57F0000017F000001" ++ "03019D7D00000000" ++ "45" ++ fuzz_driver.rep("00", 8) ++ "01" ++ fuzz_driver.rep("00", 10) ++ "080000001234004D"), // the host-unreachable behind its IPv4 header: the SOCK_RAW error path
+    fuzz_driver.seedHex("03019D7D00000000" ++ "45" ++ fuzz_driver.rep("00", 8) ++ "11" ++ fuzz_driver.rep("00", 10) ++ "080000001234004D"), // v4 host-unreachable quoting an echo-shaped UDP datagram (ip_p 17): rejected
     fuzz_driver.seedHex("0D00AF6E13570001000030390000000000000000"), // v4 timestamp request: ignored
     fuzz_driver.seedHex("0E0046471357000100003039028FB184028FB184"), // v4 timestamp reply: carries TsData
-    fuzz_driver.seedHex("0B" ++ fuzz_driver.rep("00", 7) ++ "45" ++ fuzz_driver.rep("00", 19) ++ "08" ++ fuzz_driver.rep("00", 6)), // 27 octets of quote: one short, rejected
-    fuzz_driver.seedHex("0B00A7FF00000000" ++ "45" ++ fuzz_driver.rep("00", 19) ++ "08" ++ fuzz_driver.rep("00", 7)), // 28 octets of quote: the exact accepting edge
+    fuzz_driver.seedHex("0B" ++ fuzz_driver.rep("00", 7) ++ "45" ++ fuzz_driver.rep("00", 8) ++ "01" ++ fuzz_driver.rep("00", 10) ++ "08" ++ fuzz_driver.rep("00", 6)), // 27 octets of quote: one short, rejected
+    fuzz_driver.seedHex("0B00A7FF00000000" ++ "45" ++ fuzz_driver.rep("00", 8) ++ "01" ++ fuzz_driver.rep("00", 10) ++ "08" ++ fuzz_driver.rep("00", 7)), // 28 octets of quote: the exact accepting edge
     fuzz_driver.seedHex("81004D52955A0001DBDE6D6A0000000087B90C0000000000101112131415161718191A1B1C1D1E1F202122232425262728292A2B2C2D2E2F3031323334353637"), // v6 echo reply
     fuzz_driver.seedHex("80004E52955A0001DBDE6D6A0000000087B90C0000000000101112131415161718191A1B1C1D1E1F202122232425262728292A2B2C2D2E2F3031323334353637"), // v6 echo request: ignored
     fuzz_driver.seedHex("0104FF6E000000006002D283000E11400000000000000000000000000000000100000000000000000000000000000001DAC59C3F000E002168656C6C6F36"), // v6 port-unreachable quoting UDP: next header 17
@@ -390,7 +406,14 @@ fn checkPacket(buf: []const u8) !void {
             // never for a packet too short to hold the quote it reports
             try std.testing.expect(len >= echo_header_len + 20 + echo_header_len);
         },
-        .ignored => {},
+        .ignored => {
+            // An error-type packet whose quote is long enough and echo-shaped but
+            // whose quoted protocol is not ICMP: the fping 8320a6e ip_p check.
+            if (len >= echo_header_len + 20 + echo_header_len and buf[echo_header_len] == 0x45 and
+                buf[echo_header_len + 9] != 1 and buf[echo_header_len + 20] == v4.echo_request and
+                (buf[0] == v4.dest_unreachable or buf[0] == v4.time_exceeded))
+                fuzz_driver.hit("v4_wrong_proto");
+        },
     }
     switch (raw6) {
         .echo_reply => {
@@ -441,6 +464,7 @@ test "fuzz harness: icmp reaches every branch in 500 seeds" {
         "v4_reply",
         "v4_timestamp_reply",
         "v4_error",
+        "v4_wrong_proto",
         "v6_reply",
         "v6_error",
         "strip_reply",
@@ -527,6 +551,7 @@ test "parseV4 follows the IP header lengths of the outer and the quoted header" 
     pkt[0] = v4.time_exceeded;
     pkt[1] = 1;
     pkt[8] = 0x46;
+    pkt[8 + 9] = 1;
     pkt[8 + 24] = v4.echo_request;
     std.mem.writeInt(u16, pkt[8 + 24 + 4 ..][0..2], 0xcafe, .big);
     std.mem.writeInt(u16, pkt[8 + 24 + 6 ..][0..2], 0x0304, .big);
@@ -539,6 +564,7 @@ test "parseV4 follows the IP header lengths of the outer and the quoted header" 
 test "parseV4 error kinds: redirect and parameter problem keep their own kind" {
     var pkt: [echo_header_len + 20 + echo_header_len]u8 = @splat(0);
     pkt[8] = 0x45;
+    pkt[8 + 9] = 1;
     pkt[8 + 20] = v4.echo_request;
     pkt[0] = v4.redirect;
     try std.testing.expectEqual(ErrorKind.redirect, parseV4(&pkt, false).icmp_error.kind);

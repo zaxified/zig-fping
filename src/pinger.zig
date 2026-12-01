@@ -333,9 +333,11 @@ pub const Pinger = struct {
     seqmap: SeqMap,
     sock4: ?Socket = null,
     sock6: ?Socket = null,
-    /// Monotonic time of the last transmitted packet; 0 = nothing sent yet
-    /// (CLOCK_MONOTONIC is always far past any pacing interval at startup).
-    last_send_ns: i64 = 0,
+    /// Monotonic time of the last transmitted packet; null = nothing sent
+    /// yet, so the global interval does not delay the very first packet
+    /// (fping dd892bc: CLOCK_MONOTONIC can be smaller than -i shortly
+    /// after boot, or when -i is large).
+    last_send_ns: ?i64 = null,
     inflight: u32 = 0,
     subnet_last: std.AutoHashMapUnmanaged(u128, i64) = .empty,
     prng: std.Random.DefaultPrng,
@@ -619,8 +621,10 @@ pub const Pinger = struct {
                 if (ev.time > now) break :collect;
                 if (self.inflight + n >= self.cfg.max_inflight) break :collect;
                 if (n == 0) {
-                    if (now - self.last_send_ns < @as(i64, @intCast(self.cfg.interval_ns)))
-                        break :collect;
+                    if (self.last_send_ns) |last| {
+                        if (now - last < @as(i64, @intCast(self.cfg.interval_ns)))
+                            break :collect;
+                    }
                 } else if (self.cfg.interval_ns != 0) break :collect;
                 const fam = self.targets.items[ev.target].addr.family();
                 if (n == 0) family = fam else if (fam != family) break :collect;
@@ -688,8 +692,10 @@ pub const Pinger = struct {
         var wait: ?i64 = null;
         if (self.ping_q.peek()) |ev| {
             var t = ev.time;
-            const pace = self.last_send_ns + @as(i64, @intCast(self.cfg.interval_ns));
-            if (pace > t) t = pace;
+            if (self.last_send_ns) |last| {
+                const pace = last + @as(i64, @intCast(self.cfg.interval_ns));
+                if (pace > t) t = pace;
+            }
             wait = t - now;
         }
         if (self.timeout_q.peek()) |ev| {
@@ -702,8 +708,10 @@ pub const Pinger = struct {
 
     /// Write the wire packet for `ev` into `buf` and do all pre-send
     /// bookkeeping: seqmap slot, pacing stamps, statistics and the next
-    /// probe of this target (fping cadence: scheduled relative to this
-    /// event's nominal time, not the actual send time).
+    /// probe of this target. fping cadence (fa5f052): the second probe is
+    /// scheduled from the actual send time of the first one (the global -i
+    /// gap may have delayed it well past its nominal time), every later
+    /// probe from the previous event's nominal time, so there is no drift.
     fn prepareProbe(self: *Pinger, ev: Event, now: i64, buf: []u8) RunError!u16 {
         const t = &self.targets.items[ev.target];
         const sock = self.socketFor(t.addr.family());
@@ -720,11 +728,13 @@ pub const Pinger = struct {
             icmp.writeEchoRequest(t.addr.family(), buf, sock.ident, seq) catch unreachable;
         }
 
-        t.attempts += 1;
+        // Saturating: in -l mode attempts and sent grow without bound (at
+        // -p 0.001 as root a u32 wraps after ~72 minutes).
+        t.attempts +|= 1;
         self.last_send_ns = now;
         if (self.cfg.subnet_gap_ns > 0)
             try self.subnet_last.put(self.gpa, t.addr.subnetKey(), now);
-        t.stats.sent += 1;
+        t.stats.sent +|= 1;
 
         const more = switch (self.cfg.mode) {
             .count => ev.probe + 1 < self.cfg.count,
@@ -732,8 +742,11 @@ pub const Pinger = struct {
             .alive => false,
         };
         if (more) {
+            // attempts == 1: this is the target's first probe of the round
+            // (ev.probe is a u16 and wraps in -l mode, so it cannot tell).
+            const base = if (t.attempts == 1) now else ev.time;
             try self.ping_q.push(self.gpa, .{
-                .time = ev.time + @as(i64, @intCast(self.cfg.perhost_interval_ns)),
+                .time = base + @as(i64, @intCast(self.cfg.perhost_interval_ns)),
                 .target = ev.target,
                 .probe = ev.probe +% 1,
             });
@@ -828,7 +841,7 @@ pub const Pinger = struct {
                 };
 
                 if (entry.answered) {
-                    t.stats.duplicates += 1;
+                    t.stats.duplicates +|= 1;
                     self.emit(entry.target, entry.probe, .{ .duplicate = reply_info });
                     return;
                 }
@@ -838,7 +851,7 @@ pub const Pinger = struct {
                 self.inflight -= 1;
 
                 const s = &t.stats;
-                s.recv += 1;
+                s.recv +|= 1;
                 s.last_ns = rtt;
                 s.total_ns += rtt;
                 // recv was just incremented: 1 means this is the first sample
@@ -1302,6 +1315,7 @@ fn errorV4(buf: *[icmp.echo_header_len + 20 + icmp.echo_header_len]u8, icmp_type
     buf[0] = icmp_type;
     buf[1] = code;
     buf[8] = 0x45; // quoted IP header, IHL 5
+    buf[8 + 9] = 1; // quoted protocol: ICMP (fping 8320a6e ignores anything else)
     const orig = buf[8 + 20 ..];
     orig[0] = icmp.v4.echo_request;
     std.mem.writeInt(u16, orig[4..6], ident, .big);
@@ -2113,28 +2127,69 @@ test "scheduling: an overdue event waits zero, never a negative time" {
     try std.testing.expectEqual(@as(?i64, 0), p.nextWaitNs(now));
 }
 
-test "engine: prepareProbe schedules the next probe from the nominal time and stamps the pacing state" {
+test "engine: prepareProbe schedules probe 1 from the actual send, later probes from the nominal time" {
     var rec: Rec = .{};
     var p = try testPinger(&rec, .{ .mode = .count, .count = 3, .perhost_interval_ns = 100 * ms, .subnet_gap_ns = 50 * ms });
     defer testDeinit(&p);
     const id = try p.addTarget("192.0.2.1");
     const now = monoNow();
-    const ev: Event = .{ .time = now - 5 * ms, .target = id, .probe = 0 };
+    // The first probe was due 40 ms ago (held back by the global -i gap):
+    // fping fa5f052 schedules the second one -p after the actual send.
+    const ev: Event = .{ .time = now - 40 * ms, .target = id, .probe = 0 };
     _ = try p.prepareProbe(ev, now, p.sendSlot(0));
 
     const next = p.ping_q.peek().?;
-    try std.testing.expectEqual(now - 5 * ms + 100 * ms, next.time);
+    try std.testing.expectEqual(now + 100 * ms, next.time);
     try std.testing.expectEqual(@as(u16, 1), next.probe);
     try std.testing.expectEqual(id, next.target);
-    try std.testing.expectEqual(now, p.last_send_ns);
+    try std.testing.expectEqual(@as(?i64, now), p.last_send_ns);
     try std.testing.expectEqual(@as(?i64, now), p.subnet_last.get(p.targets.items[id].addr.subnetKey()));
     try std.testing.expectEqual(@as(u32, 1), p.stats(id).sent);
     try std.testing.expectEqual(@as(u32, 1), p.targets.items[id].attempts);
+
+    // Probe 1, sent 5 ms late: probe 2 keeps the nominal cadence (no drift).
+    p.ping_q.items.len = 0;
+    _ = try p.prepareProbe(.{ .time = now + 100 * ms, .target = id, .probe = 1 }, now + 105 * ms, p.sendSlot(0));
+    try std.testing.expectEqual(now + 200 * ms, p.ping_q.peek().?.time);
 
     // The last probe of the round schedules nothing further.
     p.ping_q.items.len = 0;
     _ = try p.prepareProbe(.{ .time = now, .target = id, .probe = 2 }, now, p.sendSlot(0));
     try std.testing.expectEqual(@as(usize, 0), p.ping_q.items.len);
+}
+
+test "engine: the global interval does not hold back the very first packet" {
+    // fping dd892bc: before anything was sent there is no previous packet
+    // to keep -i away from, even when the clock is below the interval.
+    var rec: Rec = .{};
+    var p = try testPinger(&rec, .{ .interval_ns = 10_000 * ms });
+    defer testDeinit(&p);
+    const a = try p.addTarget("192.0.2.1");
+    try std.testing.expectEqual(@as(?i64, null), p.last_send_ns);
+    // A clock 1 ms after boot, far below the 10 s interval.
+    try p.ping_q.push(p.gpa, .{ .time = ms, .target = a, .probe = 0 });
+    try std.testing.expectEqual(@as(?i64, 0), p.nextWaitNs(ms));
+    // Once a packet has left, the gap applies again.
+    p.last_send_ns = ms;
+    try std.testing.expectEqual(@as(?i64, 10_000 * ms), p.nextWaitNs(ms));
+    // dispatchDue sends the first packet at once.
+    p.last_send_ns = null;
+    p.ping_q.items[0].time = monoNow() - ms;
+    try p.dispatchDue();
+    try std.testing.expectEqual(@as(u32, 1), p.stats(a).sent);
+}
+
+test "engine: loop-mode counters saturate instead of overflowing" {
+    var rec: Rec = .{};
+    var p = try testPinger(&rec, .{ .mode = .loop });
+    defer testDeinit(&p);
+    const id = try p.addTarget("192.0.2.1");
+    p.targets.items[id].attempts = std.math.maxInt(u32);
+    p.targets.items[id].stats.sent = std.math.maxInt(u32);
+    const now = monoNow();
+    _ = try p.prepareProbe(.{ .time = now, .target = id, .probe = 7 }, now, p.sendSlot(0));
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), p.targets.items[id].attempts);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), p.stats(id).sent);
 }
 
 test "engine: prepare spreads first probes over the jitter window and resets the round state" {

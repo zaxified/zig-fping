@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+### Towards fping 5.6
+
+fping tagged `v5.6-rc1` on 2026-11-28. zfping is being aligned with upstream
+`develop` at `6e3220e` (rc1 plus two commits); the release follows the final
+fping 5.6. The golden suite gains a v5.6 block, run in CI against that
+develop commit built from git (`scripts/fping-ref.sh dev`, needs autotools;
+locally it is skipped without them).
+
+Behaviour fixes ported from upstream:
+
+- The global interval (`-i`) no longer holds back the very first packet
+  (`dd892bc`): the engine used to treat "nothing sent yet" as "sent at
+  monotonic time 0", which delays the start when the clock is below `-i`.
+- In `-c`/`-l` mode a target's second probe is scheduled `-p` after its
+  first one was actually sent, not after its nominal start (`fa5f052`); with
+  many targets and `-i` the first two probes of late targets were closer
+  together than `-p`. Later probes keep the nominal cadence.
+- Loss percentages are computed in 64 bits (no overflow beyond ~42.9M
+  probes per target), and `-o` outage keeps the sub-millisecond part of
+  `-p` (`-p 1.5`, 3 lost: 4 ms, was 3 ms) (`344fcdc`).
+- `-q`/`-Q` no longer print `duplicate for [N]` lines (`3f73653`).
+- ICMP errors quoting a non-ICMP datagram are ignored (`8320a6e`).
+- Numeric options are parsed strictly (`3c88c13`): `-t`, `-i`, `-p`, `-B`
+  and `--seqmap-timeout` reject `-0`, NaN, Inf and values above their cap
+  with the usage text; `-c`/`-C` above 2147483647 are usage errors; `-p`
+  below 0.001 ms is rejected for root too (`-p 0` as root used to be
+  accepted).
+- `-g` with an end below its start, and any other empty target list (an
+  empty or comment-only `-f` file or stdin), exits 1 silently instead of
+  printing the usage text; small IPv6 `-g` ranges may cross a 64-bit
+  boundary (`8b2dafb`).
+- JSON string values are escaped (`c2b0542`), and under `-J` an
+  unresolvable target also prints fping's `{"warning": {...}}` line on
+  stdout. The latter has existed since fping 5.5 and was missing; so was
+  the flush of its stderr counterpart under `-J`.
+
+Also: the per-target `attempts`, `sent`, `recv` and `duplicates` counters
+saturate instead of overflowing (a `u32` wraps after ~72 minutes of
+`-l -p 0.001`; ReleaseSafe would panic). Library: `Pinger.last_send_ns` is
+now `?i64` (`null` until the first packet).
+
 ### Pending upstream (deferred)
 
 To be implemented once the change reaches an upstream release tag

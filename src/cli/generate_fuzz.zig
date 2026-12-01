@@ -35,6 +35,7 @@ const spec_seeds = [_][]const u8{
     fuzz_driver.seed("10.0.0.1 ::1"),
     fuzz_driver.seed("10.0.0.0 10.2.0.1"),
     fuzz_driver.seed("2001:db8::1 2001:db8:0:1::1"),
+    fuzz_driver.seed("2001:db8::ffff:ffff:ffff:fffe 2001:db8:0:1::1"),
     fuzz_driver.seed("10.0.0.0/0"),
     fuzz_driver.seed("10.0.0.0/33"),
     fuzz_driver.seed("/24"),
@@ -50,7 +51,6 @@ fn note(e: Error) !void {
         error.TooManyTargets => fuzz_driver.hit("err_toomany"),
         error.MixedFamilies => fuzz_driver.hit("err_mixed"),
         error.ScopeMismatch, error.InvalidScope => fuzz_driver.hit("err_scope"),
-        error.RangeTooWide => fuzz_driver.hit("err_toowide"),
         error.OutOfMemory => return e,
     }
 }
@@ -210,9 +210,15 @@ fn range4(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     defer freeList(gpa, &list);
     const result = generate.addRange(gpa, &list, s_text, e_text);
     const count: u64 = if (end >= start) @as(u64, end) - start + 1 else 0;
-    const want: ?Error = if (scope_mode == 1 and !mix) error.ScopeMismatch else if (mix) (if (scope_mode == 1) error.ScopeMismatch else if (scope_mode == 0) error.ScopeMismatch else error.MixedFamilies) else if (scope_mode == 0) error.InvalidScope else if (end < start) error.InvalidAddress else if (count > generate.max_generate) error.TooManyTargets else null;
+    const want: ?Error = if (scope_mode == 1 and !mix) error.ScopeMismatch else if (mix) (if (scope_mode == 1) error.ScopeMismatch else if (scope_mode == 0) error.ScopeMismatch else error.MixedFamilies) else if (scope_mode == 0) error.InvalidScope else if (count > generate.max_generate) error.TooManyTargets else null;
     try expectOutcome(result, want);
     if (want != null) return;
+    if (end < start) {
+        // fping 8b2dafb: end below start generates nothing, silently.
+        fuzz_driver.hit("range4_empty");
+        try std.testing.expectEqual(@as(usize, 0), list.items.len);
+        return;
+    }
 
     fuzz_driver.hit("range4_ok");
     try std.testing.expectEqual(@as(usize, @intCast(count)), list.items.len);
@@ -242,12 +248,17 @@ fn range6(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     var list: List = .empty;
     defer freeList(gpa, &list);
     const result = generate.addRange(gpa, &list, s_text, e_text);
-    const too_wide = (start >> 64) != (end >> 64);
-    const want: ?Error = if (scope_mode == 1) error.ScopeMismatch else if (mix) (if (scope_mode == 0) error.ScopeMismatch else error.MixedFamilies) else if (too_wide) error.RangeTooWide else if (end < start) error.InvalidAddress else if (end - start + 1 > generate.max_generate) error.TooManyTargets else null;
+    const want: ?Error = if (scope_mode == 1) error.ScopeMismatch else if (mix) (if (scope_mode == 0) error.ScopeMismatch else error.MixedFamilies) else if (end >= start and end - start >= generate.max_generate) error.TooManyTargets else null;
     try expectOutcome(result, want);
     if (want != null) return;
+    if (end < start) {
+        fuzz_driver.hit("range6_empty");
+        try std.testing.expectEqual(@as(usize, 0), list.items.len);
+        return;
+    }
 
     fuzz_driver.hit("range6_ok");
+    if ((start >> 64) != (end >> 64)) fuzz_driver.hit("range6_cross64");
     if (scope_mode == 0) fuzz_driver.hit("scoped_ok");
     try std.testing.expectEqual(@as(usize, @intCast(end - start + 1)), list.items.len);
     try std.testing.expectEqual(start, try v6Of(list.items[0]));
@@ -278,6 +289,8 @@ test "fuzz harness: generate reaches every branch in 500 seeds" {
         "err_toomany",
         "err_mixed",
         "err_scope",
-        "err_toowide",
+        "range4_empty",
+        "range6_empty",
+        "range6_cross64",
     });
 }
