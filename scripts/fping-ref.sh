@@ -17,24 +17,37 @@
 # SHA256 below was pinned from a download of the official tarball; the dev
 # build is pinned by its commit hash.
 #
+# While the develop pin is the release commit itself (right after a release
+# review), `dev` returns the release reference instead of building the same
+# sources a second time; scripts/test.sh then skips the duplicate run.
+#
 # Usage: scripts/fping-ref.sh [dev]   (prints <cache>/install/sbin/fping)
 #   FPING_REF_MAKE="hw run --slots 1 --name fping-ref --" overrides how
 #   make is wrapped (default: plain make).
 
 set -eu
 
-VERSION=5.5
-SHA256=15c4e32b6c55ff105bafe03e8c91c7ca1b2eda31bf9a7127326bb87887ee18fe
+VERSION=5.6
+SHA256=fb5a15e1ad5ce8f287383d985ba18818c83d2460c7a5df4f65b2362300035d93
+# The upstream commit the v$VERSION tag points at.
+RELEASE_COMMIT=5c36bb2641781c79052b63405e8f8e8ba9ed09ae
 URL="https://fping.org/dist/fping-$VERSION.tar.gz"
 
 # Keep in sync with "Ported-from commit" in CLAUDE.md.
-DEV_COMMIT=6e3220e304655c9b826d104d4ed2e08f303ef716
+DEV_COMMIT=5c36bb2641781c79052b63405e8f8e8ba9ed09ae
 DEV_REPO=https://github.com/schweikert/fping
 
 MODE=${1:-release}
 case "$MODE" in
 release) ;;
-dev) VERSION=dev-$(printf %.12s "$DEV_COMMIT") ;;
+dev)
+    if [ "$DEV_COMMIT" = "$RELEASE_COMMIT" ]; then
+        echo "fping-ref: develop pin is the v$VERSION release commit" >&2
+        MODE=release
+    else
+        VERSION=dev-$(printf %.12s "$DEV_COMMIT")
+    fi
+    ;;
 *)
     echo "usage: scripts/fping-ref.sh [dev]" >&2
     exit 2

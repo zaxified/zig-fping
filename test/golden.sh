@@ -12,7 +12,8 @@
 # block exist in fping 5.1 (the oldest reference we test against) and run
 # against any reference; the "v5.5" block (options and messages added after
 # 5.1) runs only when the reference is >= 5.5 and prints one SKIP line
-# otherwise. scripts/fping-ref.sh builds a pinned 5.5 reference.
+# otherwise; the "v5.6" block likewise needs >= 5.6. scripts/fping-ref.sh
+# builds the pinned release reference (5.6).
 
 set -u
 
@@ -211,8 +212,19 @@ golden "backoff too large"      full -B 6 127.0.0.1
 golden "backoff too small"      full -B 0.5 127.0.0.1
 golden "ttl out of range"       full -H 300 127.0.0.1
 golden "only one of a, u"       full -a -u 127.0.0.1
+# -g argument errors: fping's own message (CIDR form with its comma), not
+# a usage dump.
+golden "-g CIDR bad address"    full -g foo/24
+golden "-g range bad address"   full -g foo bar
+golden "-g v4 mask range"       full -g 127.0.0.0/40
+golden "-g scope on IPv4"       full -g 127.0.0.1%lo/32
+golden "-g unknown scope"       full -g fe80::1%no-such-if/127
+golden "-g mask with +"         full -g 127.0.0.0/+31 -r 0 -t 100
+golden "-4 IPv6 literal"        full -4 -t 100 ::1
+golden "-6 IPv4 literal"        full -6 -t 100 127.0.0.1
 # Usage dumps list each port's own option set, so compare exit codes only.
 golden "invalid option value"   rc   -c x
+golden "-g mask not a number"   rc   -g 127.0.0.0/x
 golden "generate without args"  rc   -g
 golden "ttl zero"               rc   -H 0 127.0.0.1
 
@@ -316,8 +328,8 @@ else
 fi
 
 # ---- v5.6 scenarios: behaviour changed or added in fping 5.6 ---------------
-# Run against the pinned upstream develop reference (scripts/fping-ref.sh dev)
-# until 5.6 is released.
+# Ported from 5.6-rc1 ahead of the release; the 5.6 release tarball is the
+# reference since 2026-12-08.
 if ref_ge 5 6; then
     # 3c88c13: -p below 0.001 ms is rejected for root too; strict numbers.
     golden "v5.6 -p 0 as root"      full -p 0 -c 1 127.0.0.1
@@ -347,6 +359,15 @@ if ref_ge 5 6; then
     golden "v5.6 reply-dst -J ttl"   full -J --print-reply-dst --print-ttl -c 1 127.0.0.1 ::1
     golden "v5.6 reply-dst -a"       full --print-reply-dst -a 127.0.0.1
     golden "v5.6 reply-dst timeout"  full --print-reply-dst -c 1 -t 100 192.0.2.9
+    # -g messages that changed after 5.1 (IPv6 -g, scope checks, family
+    # hints): range ends of two families, IPv6 mask range, scope position
+    # and mismatch, -4/-6 with -g.
+    golden "v5.6 -g mixed families" full -g ::1 127.0.0.1
+    golden "v5.6 -g v6 mask range"  full -g ::/64
+    golden "v5.6 -g scope after /"  full -g fe80::1/127%lo
+    golden "v5.6 -g scope mismatch" full -g fe80::1%lo fe80::2
+    golden "v5.6 -4 -g IPv6"        full -4 -g ::1/127
+    golden "v5.6 -6 -g IPv4 range"  full -6 -g 127.0.0.1 127.0.0.2
     # c2b0542: JSON strings are escaped.
     golden "v5.6 -J escaped name"   full -J -c 1 -t 100 'bad"name.invalid' 127.0.0.1
 else

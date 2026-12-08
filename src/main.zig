@@ -144,33 +144,6 @@ pub fn main(init: std.process.Init) !void {
 
     validate(opts, err);
 
-    // ---- Build the raw target list ------------------------------------
-    // fping treats file/generate/cmdline conflicts and bad -g arguments as
-    // usage(1) errors (usage dump, exit 1).
-    var raw_targets: std.ArrayList([]const u8) = .empty;
-    if (opts.generate) {
-        if (opts.file != null) usageError(err);
-        switch (parsed.targets.items.len) {
-            1 => generate.addCidr(arena, &raw_targets, parsed.targets.items[0]) catch |e|
-                generateFail(err, e),
-            2 => generate.addRange(arena, &raw_targets, parsed.targets.items[0], parsed.targets.items[1]) catch |e|
-                generateFail(err, e),
-            else => usageError(err),
-        }
-    } else if (opts.file) |path| {
-        if (parsed.targets.items.len > 0) usageError(err);
-        try readTargetFile(arena, init.io, &raw_targets, path, err);
-    } else if (parsed.targets.items.len > 0) {
-        try raw_targets.appendSlice(arena, parsed.targets.items);
-    } else {
-        // fping reads targets from stdin when none are given.
-        try readTargetFile(arena, init.io, &raw_targets, "-", err);
-    }
-    // fping (`if (!num_hosts) exit(num_noaddress ? 2 : 1)`): an empty target
-    // list (-g with end < start, an empty or comment-only file or stdin) exits
-    // silently with 1; nothing has been looked up yet, so never 2 here.
-    if (raw_targets.items.len == 0) std.process.exit(exit_usage);
-
     // ---- Engine configuration ------------------------------------------
     const count_mode = opts.count != null;
     const probes: u32 = opts.count orelse 1;
@@ -216,12 +189,48 @@ pub fn main(init: std.process.Init) !void {
         failInternal(err, "cannot initialize pinger: {s}", .{@errorName(e)});
     defer pinger.deinit();
 
+    // ---- Sockets ---------------------------------------------------------
+    // fping opens both ICMP sockets before it reads a target, and resolves
+    // names only in a family whose socket opened (1d5795c): a single-stack
+    // host pings "localhost" over the family it has instead of failing.
+    const plan = openSockets(&pinger, opts) catch |e| runFailed(err, opts, e);
+
+    // ---- Build the raw target list ------------------------------------
+    // fping treats file/generate/cmdline conflicts and bad -g arguments as
+    // usage(1) errors (usage dump, exit 1).
+    var raw_targets: std.ArrayList([]const u8) = .empty;
+    var gen_diag: generate.Diagnostic = .{};
+    if (opts.generate) {
+        if (opts.file != null) usageError(err);
+        switch (parsed.targets.items.len) {
+            1 => generate.addCidr(arena, &raw_targets, parsed.targets.items[0], plan.family, &gen_diag) catch |e|
+                generateFail(err, .cidr, e, gen_diag),
+            2 => generate.addRange(arena, &raw_targets, parsed.targets.items[0], parsed.targets.items[1], plan.family, &gen_diag) catch |e|
+                generateFail(err, .range, e, gen_diag),
+            else => usageError(err),
+        }
+    } else if (opts.file) |path| {
+        if (parsed.targets.items.len > 0) usageError(err);
+        try readTargetFile(arena, init.io, &raw_targets, path, err);
+    } else if (parsed.targets.items.len > 0) {
+        try raw_targets.appendSlice(arena, parsed.targets.items);
+    } else {
+        // fping reads targets from stdin when none are given.
+        try readTargetFile(arena, init.io, &raw_targets, "-", err);
+    }
+    // fping (`if (!num_hosts) exit(num_noaddress ? 2 : 1)`): an empty target
+    // list (-g with end < start, an empty or comment-only file or stdin) exits
+    // silently with 1; nothing has been looked up yet, so never 2 here.
+    if (raw_targets.items.len == 0) std.process.exit(exit_usage);
+
     // ---- Resolve targets -------------------------------------------------
     var states: std.ArrayList(TargetState) = .empty;
     var num_noaddress: u32 = 0;
     for (raw_targets.items) |name| {
-        const family_filter: ?Io.net.IpAddress.Family =
-            if (opts.ipv4_only) .ip4 else if (opts.ipv6_only) .ip6 else null;
+        const family_filter: ?Io.net.IpAddress.Family = if (plan.family) |f| switch (f) {
+            .v4 => .ip4,
+            .v6 => .ip6,
+        } else null;
         var addrs_buf: [32]fping.Addr = undefined;
         const addrs = resolveTarget(init.io, name, family_filter, opts.all_addrs, &addrs_buf) catch |e| {
             // fping warns via print_warning (stderr, suppressed by -q) with
@@ -278,6 +287,8 @@ pub fn main(init: std.process.Init) !void {
         err.flush() catch {};
         std.process.exit(exit_noaddress);
     }
+    // fping binds -S only now, after the targets (and their warnings).
+    if (plan.deferred) |e| runFailed(err, opts, e);
 
     var local_tz = fping.LocalTz.load(arena);
     defer local_tz.deinit();
@@ -347,10 +358,77 @@ fn runEngine(pinger: *fping.Pinger, ctx: *Ctx) !void {
     }
 }
 
+/// What openSockets learned: the family names resolve to, and a -S bind
+/// failure that fping reports only after resolving the targets.
+const SocketPlan = struct {
+    /// fping's hints_ai_family: -4/-6, or the only family whose socket
+    /// opened; null resolves both.
+    family: ?generate.Family,
+    deferred: ?anyerror = null,
+};
+
+/// fping 5.6 main(): open the socket of every family not ruled out by
+/// -4/-6, fail when none opened or the requested one did not ("can't create
+/// socket"), and narrow an unspecified family to the one that opened.
+fn openSockets(pinger: *fping.Pinger, opts: options_mod.Options) anyerror!SocketPlan {
+    const requested: ?generate.Family = if (opts.ipv4_only) .v4 else if (opts.ipv6_only) .v6 else null;
+    var plan: SocketPlan = .{ .family = requested };
+    var why: ?anyerror = null;
+    const ok4 = !opts.ipv6_only and try openFamily(pinger, .v4, &plan, &why);
+    const ok6 = !opts.ipv4_only and try openFamily(pinger, .v6, &plan, &why);
+    plan.family = narrowFamily(requested, ok4, ok6) catch return why.?;
+    return plan;
+}
+
+/// fping 5.6 (1d5795c): no socket, or none of the requested family, is
+/// "can't create socket"; an unspecified family narrows to the one open.
+fn narrowFamily(requested: ?generate.Family, ok4: bool, ok6: bool) error{NoSocket}!?generate.Family {
+    if (!ok4 and !ok6) return error.NoSocket;
+    if (requested) |f| return if ((f == .v4 and ok4) or (f == .v6 and ok6)) f else error.NoSocket;
+    if (!ok4) return .v6;
+    if (!ok6) return .v4;
+    return null;
+}
+
+test "socket availability narrows the resolver family like fping 5.6" {
+    const t = std.testing;
+    try t.expectEqual(@as(?generate.Family, null), try narrowFamily(null, true, true));
+    try t.expectEqual(@as(?generate.Family, .v4), try narrowFamily(null, true, false));
+    try t.expectEqual(@as(?generate.Family, .v6), try narrowFamily(null, false, true));
+    try t.expectError(error.NoSocket, narrowFamily(null, false, false));
+    try t.expectEqual(@as(?generate.Family, .v4), try narrowFamily(.v4, true, false));
+    try t.expectError(error.NoSocket, narrowFamily(.v4, false, true));
+    try t.expectEqual(@as(?generate.Family, .v6), try narrowFamily(.v6, false, true));
+    try t.expectError(error.NoSocket, narrowFamily(.v6, true, false));
+}
+
+/// Open one family's socket. A family the host cannot open (no permission,
+/// no kernel support) is fping's `socketN < 0`: not fatal by itself. The
+/// first reason is kept for the message, a permission problem preferred
+/// (its hint is the actionable one).
+fn openFamily(pinger: *fping.Pinger, fam: generate.Family, plan: *SocketPlan, why: *?anyerror) anyerror!bool {
+    pinger.openSocket(fam) catch |e| switch (e) {
+        error.PermissionDenied, error.AddressFamilyUnsupported => {
+            if (why.* == null or e == error.PermissionDenied) why.* = e;
+            return false;
+        },
+        // fping opened this socket; only its -S bind failed, which fping
+        // reports after the targets are resolved.
+        error.SourceAddressBind => {
+            plan.deferred = e;
+            return true;
+        },
+        else => return e,
+    };
+    return true;
+}
+
 fn runFailed(err: *Io.Writer, opts: options_mod.Options, e: anyerror) noreturn {
     switch (e) {
+        // fping's crash_and_burn() line first (exit 4), then what to do.
+        error.AddressFamilyUnsupported => failInternal(err, "can't create socket (must run as root?)", .{}),
         error.PermissionDenied => failInternal(err,
-            \\cannot open ICMP socket: permission denied
+            \\can't create socket (must run as root?)
             \\hint: allow unprivileged ping sockets:
             \\  sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
             \\or grant the binary raw-socket capability:
@@ -459,10 +537,15 @@ fn usageError(err: *Io.Writer) noreturn {
 
 /// -g generator failure: fping reports an exceeded MAX_GENERATE with its own
 /// message (add_addr_range_ipv4/ipv6) and everything else through usage(1).
-fn generateFail(err: *Io.Writer, e: generate.Error) noreturn {
+fn generateFail(err: *Io.Writer, form: generate.Form, e: generate.Error, diag: generate.Diagnostic) noreturn {
     switch (e) {
-        error.TooManyTargets => failUsage(err, "-g parameter generates too many addresses", .{}),
-        else => usageError(err),
+        error.Usage => usageError(err),
+        error.OutOfMemory => failInternal(err, "out of memory", .{}),
+        else => {
+            generate.printError(err, prog, form, e, diag) catch {};
+            err.flush() catch {};
+            std.process.exit(exit_usage);
+        },
     }
 }
 
@@ -562,6 +645,9 @@ test "collectAddresses drains more results than the queue holds" {
 fn gaiReason(e: anyerror) []const u8 {
     return switch (e) {
         error.UnknownHostName, error.NoAddressReturned => "Name or service not known",
+        // getaddrinfo's EAI_ADDRFAMILY: a numeric address of the other
+        // family than -4/-6 (or a single-stack host) asks for.
+        error.AddressFamilyMismatch => "Address family for hostname not supported",
         else => "Temporary failure in name resolution",
     };
 }
@@ -580,7 +666,7 @@ fn resolveTarget(
                 .v4 => f == .ip4,
                 .v6 => f == .ip6,
             };
-            if (!matches) return error.UnknownHostName;
+            if (!matches) return error.AddressFamilyMismatch;
         }
         out_buf[0] = addr;
         return out_buf[0..1];

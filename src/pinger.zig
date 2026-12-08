@@ -443,11 +443,37 @@ pub const Pinger = struct {
             .v4 => need4 = true,
             .v6 => need6 = true,
         };
+        if (need4) try self.openSocket(.v4);
+        if (need6) try self.openSocket(.v6);
+        // fping 6e7c2a0: a socket opened ahead (openSocket) whose family
+        // has no target is closed before probing; a raw one would
+        // otherwise wake the loop for every ICMP packet of that family.
+        if (!need4) if (self.sock4) |*s| {
+            s.close();
+            self.sock4 = null;
+        };
+        if (!need6) if (self.sock6) |*s| {
+            s.close();
+            self.sock6 = null;
+        };
+    }
+
+    /// Open the socket of one family now instead of on the first prepare().
+    /// No-op when it is already open. prepare() opens only the families the
+    /// targets need; a caller that wants fping's start-up order (both
+    /// sockets first, then name resolution narrowed to the family that
+    /// opened) calls this before adding targets. A failed open leaves the
+    /// family closed, so prepare() retries it if a target needs it.
+    pub fn openSocket(self: *Pinger, fam: icmp.Family) RunError!void {
+        switch (fam) {
+            .v4 => if (self.sock4 != null) return,
+            .v6 => if (self.sock6 != null) return,
+        }
         const oiface_index: ?u32 = if (self.cfg.oiface) |name|
             netutil.ifNameToIndex(name) orelse return error.UnknownInterface
         else
             null;
-        const base: Socket.Options = .{
+        var opts: Socket.Options = .{
             .recv_buf_size = self.cfg.recv_buf_size,
             .ttl = self.cfg.ttl,
             .tos = self.cfg.tos,
@@ -459,15 +485,15 @@ pub const Pinger = struct {
             .recv_errors = self.cfg.icmp_errors_dgram,
             .recv_dst = self.cfg.recv_dst,
         };
-        if (need4 and self.sock4 == null) {
-            var opts = base;
-            if (self.cfg.source4) |src| opts.source = .{ .v4 = src.v4 };
-            self.sock4 = try Socket.open(.v4, self.cfg.socket_mode, opts);
-        }
-        if (need6 and self.sock6 == null) {
-            var opts = base;
-            if (self.cfg.source6) |src| opts.source = .{ .v6 = src.v6 };
-            self.sock6 = try Socket.open(.v6, self.cfg.socket_mode, opts);
+        switch (fam) {
+            .v4 => {
+                if (self.cfg.source4) |src| opts.source = .{ .v4 = src.v4 };
+                self.sock4 = try Socket.open(.v4, self.cfg.socket_mode, opts);
+            },
+            .v6 => {
+                if (self.cfg.source6) |src| opts.source = .{ .v6 = src.v6 };
+                self.sock6 = try Socket.open(.v6, self.cfg.socket_mode, opts);
+            },
         }
     }
 
@@ -2096,6 +2122,23 @@ test "engine: a rejected send frees the slot, is counted and finishes the target
     try std.testing.expectEqual(@as(?SeqMap.Entry, null), p.seqmap.fetch(0));
     try std.testing.expectEqual(@as(u32, 0), p.inflight);
     try std.testing.expect(p.targets.items[id].done);
+}
+
+test "engine: prepare closes a socket opened ahead whose family has no target (fping 6e7c2a0)" {
+    var p = try Pinger.init(std.testing.allocator, .{});
+    defer p.deinit();
+    inline for (.{ .v4, .v6 }) |fam| p.openSocket(fam) catch |e| switch (e) {
+        error.PermissionDenied, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => return e,
+    };
+    // Opening again is a no-op: the same descriptor stays.
+    const fd4 = p.sock4.?.fd;
+    try p.openSocket(.v4);
+    try std.testing.expectEqual(fd4, p.sock4.?.fd);
+    _ = try p.addTarget("127.0.0.1");
+    try p.prepare();
+    try std.testing.expectEqual(fd4, p.sock4.?.fd);
+    try std.testing.expectEqual(@as(?Socket, null), p.sock6);
 }
 
 test "engine: max_inflight caps the batch being collected, not just the running total" {

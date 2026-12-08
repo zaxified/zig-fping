@@ -38,6 +38,23 @@ Behaviour fixes ported from upstream:
   stdout. The latter has existed since fping 5.5 and was missing; so was
   the flush of its stderr counterpart under `-J`.
 
+- Single-stack hosts (`1d5795c`): the CLI opens the IPv4 and IPv6 sockets
+  before it reads any target, as fping does, and when only one family can
+  be opened it resolves names in that family alone. A dual-stack name such
+  as `localhost` on a host without IPv6 sockets used to resolve to `::1`
+  and abort the whole run (`run failed: AddressFamilyUnsupported`); it now
+  pings `127.0.0.1`, and an address of the missing family gets fping's
+  per-target `Address family for hostname not supported`. With no socket
+  at all, or none of the family `-4`/`-6`/`--icmp-timestamp` ask for, zfping
+  exits 4 with fping's `can't create socket (must run as root?)` (followed
+  by the `ping_group_range`/`setcap` hint when the cause is a permission
+  problem). A `-S` bind failure is still reported after the targets are
+  resolved, where fping binds. `test/singlestack.sh` diffs these cases
+  against the reference fping with one family blocked by seccomp
+  (`systemd-run --user -p RestrictAddressFamilies=`). Library:
+  `Pinger.openSocket(family)` opens a socket ahead of `prepare()`, which
+  closes it again if no target needs that family (`6e7c2a0`).
+
 - A SIGQUIT snapshot appears as soon as the signal arrives, not with the
   next probe outcome (up to `-p`/`-t` later), and under `-Q` it no longer
   resets the interval counters (`24bf78f`). `-Q` reports are now printed
@@ -60,6 +77,23 @@ New in fping 5.6:
   where fping prints `unknown` (fping takes it from the IP header, which
   only a raw socket sees). Library: `Config.recv_dst`, `ReplyInfo.dst`,
   `socket.Options.recv_dst`, `RecvInfo.dst`.
+
+Also fixed, found while porting `1d5795c` (fping behaves the same since
+before 5.1, unless noted):
+
+- `-g` argument errors print fping's message and exit 1 instead of the
+  usage text: `can't parse address <a>: Name or service not known` (also
+  for a scope on an IPv4 address or a scope naming no interface — fping
+  resolves it while parsing), `netmask must be between 1 and 32 (is: N)` /
+  `65 and 128`, `address scope must precede prefix length`, `different
+  scopes for start and end addresses`, and for a range end of the other
+  family, or an address outside `-4`/`-6`, `Address family for hostname
+  not supported`. The CIDR form keeps upstream's `<prog>, can't parse
+  address` (comma). The prefix length is parsed like fping's
+  `strtoul_strict` (`/+24` and leading blanks accepted, anything else is
+  the usage text). `-g` now honours `-4`/`-6`.
+- A numeric target of the family `-4`/`-6` excludes prints `Address family
+  for hostname not supported`, not `Name or service not known`.
 
 Also fixed: a long option that takes no value, given one (`--quiet=1`),
 is rejected like fping does (`option takes no arguments -- 'quiet'`, exit
@@ -99,10 +133,10 @@ commits); the previous pin was `8163e28`. 60 commits touch `src/`/`doc/`.
 | `749dbae` | unallocated seqmap slots | already equivalent (`?Entry`) |
 | `4814b97`, `4b0f88f` | loop-mode event ring sizing | n/a (no per-host ring) |
 | `b87f2b3`, `4bcc11d` | realtime clock for wall-clock output, timestamp formatting guards | already equivalent |
-| `6e7c2a0` | close the unused socket before main_loop | already equivalent (sockets opened per needed family) |
+| `6e7c2a0` | close the unused socket before main_loop | ported with `1d5795c` (`prepare()` closes a socket opened ahead whose family has no target) |
 | `c24d69c`, `c1797a5`, `e3ca540`, `985083a` | checksum over-read, 1-byte cmsg, cmsg alignment, IP_PKTINFO guard | already equivalent |
 | `d959726`, `39bbfd2`, `9ce4242`, `ce5ccde`, `50f0856` | `--oiface` setup order, usage defaults, dead output code | already equivalent |
-| `1d5795c` | `-4` socket check, single-stack resolver narrowing | deferred (low priority; single-stack hosts only) |
+| `1d5795c` | `-4` socket check, single-stack resolver narrowing | ported |
 | `cfae41e`, `03c2376`, `9d35194`, `9a1d693`, `afb3d99`, `87c026a`, `173222c` | getnameinfo guard, per-platform `--oiface`, F_GETFL, setuid, macOS/BSD TOS | n/a (Linux-only, no libc, no setuid) |
 | `6a39cfa`, `b983a73`, `6e574ac`, `f100da3`, `ba86888`, `64c3af8`, `22c739c`, `bef5820`, `0ef2226`, `a22d8b9`, `0ed997e`, `aad078a`, `8c70c18`, `0e8eca4`, `80da2aa`, `d10ba25` | refactors, compiler warnings, build | skipped (upstream-internal) |
 | `b092635`, `89e5e17`, `e7179c7`, `ef80b29`, `bc500a2`, `75822e2` | coverage markers, defensive guards, C unit tests | n/a |

@@ -13,15 +13,17 @@
 #   artifact instead of rebuilding it.
 #
 # Golden reference: FPING_REF=<path> pins one fping binary. Otherwise the
-# pinned fping 5.5 is built (cached) by scripts/fping-ref.sh, and the
-# distro fping (e.g. 5.1) is diffed as well when installed, so both the
-# oldest and the newest supported reference are covered. If 5.5 cannot be
-# built (no C compiler / network), the distro fping alone is used.
+# pinned release fping (the "Compatible-with release") is built (cached) by
+# scripts/fping-ref.sh, and the distro fping (e.g. 5.1) is diffed as well
+# when installed, so both the oldest and the newest supported reference are
+# covered. If the release cannot be built (no C compiler / network), the
+# distro fping alone is used.
 #
 # The pinned upstream develop commit (scripts/fping-ref.sh dev) is diffed as
 # well when it can be built; that needs autoconf/automake, so locally it is
 # skipped without them. FPING_REF_DEV=require (set in CI) makes a failed dev
-# build fatal instead.
+# build fatal instead. While the develop pin is the release commit, both are
+# the same binary and the second run is skipped.
 
 set -eu
 
@@ -84,21 +86,30 @@ if [ -n "${FPING_REF:-}" ]; then
     sh test/golden.sh "$ZFPING_BIN" "$FPING_REF"
 else
     SYS_FPING=$(command -v fping || true)
-    if REF55=$(sh scripts/fping-ref.sh); then
-        sh test/golden.sh "$ZFPING_BIN" "$REF55"
+    REFREL=
+    if REFREL=$(sh scripts/fping-ref.sh); then
+        sh test/golden.sh "$ZFPING_BIN" "$REFREL"
         if [ -n "$SYS_FPING" ]; then
             sh test/golden.sh "$ZFPING_BIN" "$SYS_FPING"
         fi
     elif [ -n "$SYS_FPING" ]; then
-        echo "warning: fping 5.5 reference unavailable, using the system fping" >&2
+        echo "warning: release fping reference unavailable, using the system fping" >&2
         sh test/golden.sh "$ZFPING_BIN" "$SYS_FPING"
     else
         # golden.sh itself skips (exit 0) without a reference; the gate must not.
-        echo "error: no reference fping (fping 5.5 could not be built, none installed)" >&2
+        echo "error: no reference fping (the release fping could not be built, none installed)" >&2
         exit 1
     fi
+    if [ -n "$REFREL" ]; then
+        echo "==> single-stack host tests against the release fping"
+        sh test/singlestack.sh "$(realpath "$ZFPING_BIN")" "$REFREL"
+    fi
     if REFDEV=$(sh scripts/fping-ref.sh dev); then
-        sh test/golden.sh "$ZFPING_BIN" "$REFDEV"
+        if [ "$REFDEV" = "$REFREL" ]; then
+            echo "golden-diff against upstream develop: the pin is the release commit, already covered"
+        else
+            sh test/golden.sh "$ZFPING_BIN" "$REFDEV"
+        fi
     elif [ "${FPING_REF_DEV:-}" = require ]; then
         echo "error: the upstream develop reference could not be built" >&2
         exit 1

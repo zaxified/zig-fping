@@ -30,8 +30,10 @@ const spec_seeds = [_][]const u8{
     fuzz_driver.seed("2001:db8::/64"),
     fuzz_driver.seed("fe80::%2/127"),
     fuzz_driver.seed("10.0.0.250 10.0.1.2"),
-    fuzz_driver.seed("fe80::1%eth0 fe80::2%eth0"),
-    fuzz_driver.seed("fe80::1%eth0 fe80::2%eth1"),
+    fuzz_driver.seed("fe80::1%lo fe80::2%lo"),
+    fuzz_driver.seed("fe80::1%lo fe80::2%2"),
+    fuzz_driver.seed("fe80::1/127%lo"),
+    fuzz_driver.seed("10.0.0.0/+24"),
     fuzz_driver.seed("10.0.0.1 ::1"),
     fuzz_driver.seed("10.0.0.0 10.2.0.1"),
     fuzz_driver.seed("2001:db8::1 2001:db8:0:1::1"),
@@ -46,20 +48,36 @@ const spec_seeds = [_][]const u8{
 
 fn note(e: Error) !void {
     switch (e) {
+        error.Usage => fuzz_driver.hit("err_usage"),
         error.InvalidAddress => fuzz_driver.hit("err_addr"),
-        error.InvalidMask => fuzz_driver.hit("err_mask"),
+        error.MaskRangeV4, error.MaskRangeV6 => fuzz_driver.hit("err_mask"),
         error.TooManyTargets => fuzz_driver.hit("err_toomany"),
-        error.MixedFamilies => fuzz_driver.hit("err_mixed"),
-        error.ScopeMismatch, error.InvalidScope => fuzz_driver.hit("err_scope"),
+        error.FamilyMismatch => fuzz_driver.hit("err_family"),
+        error.ScopeMismatch, error.ScopeAfterMask, error.ScopeTooLong => fuzz_driver.hit("err_scope"),
         error.OutOfMemory => return e,
     }
+    // Every error but these two has a message; rendering it must not fail.
+    if (e != error.Usage) {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try generate.printError(&w, "fping", .cidr, e, .{ .addr = "x", .mask = 7 });
+    }
+}
+
+/// A family hint as fping's hints_ai_family: mostly none, sometimes -4/-6.
+fn familyOf(comptime S: type, src: *S) ?generate.Family {
+    return switch (src.index(6)) {
+        0 => .v4,
+        1 => .v6,
+        else => null,
+    };
 }
 
 fn generateHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     var buf: [96]u8 = undefined;
     const len: usize = src.slice(&buf);
     if (len != 0) fuzz_driver.hit("raw_nonempty");
-    try checkRaw(gpa, buf[0..len], src.index(len + 1));
+    try checkRaw(gpa, buf[0..len], src.index(len + 1), familyOf(S, src));
 
     const body = fuzz_driver.frameOf(spec_seeds[src.index(spec_seeds.len)]);
     var mut: [96]u8 = undefined;
@@ -68,7 +86,7 @@ fn generateHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         mut[src.index(body.len)] = src.value(u8);
         fuzz_driver.hit("mutated");
     };
-    try checkRaw(gpa, mut[0..body.len], src.index(body.len + 1));
+    try checkRaw(gpa, mut[0..body.len], src.index(body.len + 1), familyOf(S, src));
 
     try cidr4(S, src, gpa);
     try cidr6(S, src, gpa);
@@ -78,16 +96,25 @@ fn generateHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
 
 /// No oracle beyond "no crash, no leak, a known error": the text is a CIDR as
 /// a whole, and a range split at its first space (else at `split_hint`).
-fn checkRaw(gpa: std.mem.Allocator, text: []const u8, split_hint: usize) !void {
+fn checkRaw(gpa: std.mem.Allocator, text: []const u8, split_hint: usize, family: ?generate.Family) !void {
+    var d: generate.Diagnostic = .{};
     var list: List = .empty;
     defer freeList(gpa, &list);
-    generate.addCidr(gpa, &list, text) catch |e| try note(e);
+    generate.addCidr(gpa, &list, text, family, &d) catch |e| try note(e);
+    // The reported address is always a slice of the input.
+    if (d.addr.len > 0) try std.testing.expect(isSliceOf(d.addr, text));
     var list2: List = .empty;
     defer freeList(gpa, &list2);
     const at = std.mem.findScalar(u8, text, ' ');
     const first = text[0 .. at orelse split_hint];
     const second = text[if (at) |a| a + 1 else split_hint..];
-    generate.addRange(gpa, &list2, first, second) catch |e| try note(e);
+    generate.addRange(gpa, &list2, first, second, family, &d) catch |e| try note(e);
+}
+
+fn isSliceOf(part: []const u8, whole: []const u8) bool {
+    const p = @intFromPtr(part.ptr);
+    const w = @intFromPtr(whole.ptr);
+    return p >= w and p + part.len <= w + whole.len;
 }
 
 fn expectOutcome(result: Error!void, want: ?Error) !void {
@@ -116,7 +143,7 @@ fn v6Of(text: []const u8) !u128 {
     return std.mem.readInt(u128, &ip.ip6.bytes, .big);
 }
 
-const scopes = [_][]const u8{ "", "", "", "%2", "%eth0" };
+const scopes = [_][]const u8{ "", "", "", "%2", "%lo" };
 
 fn cidr4(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     const masks = [_]u8{ 0, 1, 8, 14, 26, 27, 28, 29, 30, 31, 32, 33, 255 };
@@ -127,18 +154,21 @@ fn cidr4(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
         else => 0x0a00_0000 | @as(u32, src.value(u16)),
     };
     const mask = masks[src.index(masks.len)];
-    const scope = if (src.index(8) == 0) "%eth0" else "";
+    const scope = if (src.index(8) == 0) "%lo" else "";
+    const wrong_family = src.index(8) == 0;
     var ab: [16]u8 = undefined;
     var tb: [64]u8 = undefined;
     const text = std.fmt.bufPrint(&tb, "{s}{s}/{d}", .{ fmtV4(&ab, addr), scope, mask }) catch unreachable;
 
     var list: List = .empty;
     defer freeList(gpa, &list);
-    const result = generate.addCidr(gpa, &list, text);
-    // The order of checks in addCidr: scope, then mask range, then the limit.
+    var d: generate.Diagnostic = .{};
+    const result = generate.addCidr(gpa, &list, text, if (wrong_family) .v6 else null, &d);
+    // The order of checks in addCidr: address (a scope on IPv4 does not
+    // parse), family, then mask range, then the limit.
     const host_bits: u6 = if (mask >= 1 and mask <= 32) @intCast(32 - mask) else 0;
     const count: u64 = (@as(u64, 1) << host_bits) -| @as(u64, if (mask < 31) 2 else 0);
-    const want: ?Error = if (scope.len != 0) error.InvalidScope else if (mask < 1 or mask > 32) error.InvalidMask else if (count > generate.max_generate) error.TooManyTargets else null;
+    const want: ?Error = if (scope.len != 0) error.InvalidAddress else if (wrong_family) error.FamilyMismatch else if (mask < 1 or mask > 32) error.MaskRangeV4 else if (count > generate.max_generate) error.TooManyTargets else null;
     try expectOutcome(result, want);
     if (want != null) return;
 
@@ -164,9 +194,11 @@ fn cidr6(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
 
     var list: List = .empty;
     defer freeList(gpa, &list);
-    const result = generate.addCidr(gpa, &list, text);
+    const wrong_family = src.index(8) == 0;
+    var d: generate.Diagnostic = .{};
+    const result = generate.addCidr(gpa, &list, text, if (wrong_family) .v4 else null, &d);
     const host_bits: u7 = if (mask >= 65 and mask <= 128) @intCast(128 - mask) else 0;
-    const want: ?Error = if (mask < 65 or mask > 128) error.InvalidMask else if (host_bits >= 17) error.TooManyTargets else null;
+    const want: ?Error = if (wrong_family) error.FamilyMismatch else if (mask < 65 or mask > 128) error.MaskRangeV6 else if (host_bits >= 17) error.TooManyTargets else null;
     try expectOutcome(result, want);
     if (want != null) return;
 
@@ -201,16 +233,18 @@ fn range4(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     var eb: [16]u8 = undefined;
     var s_text_buf: [32]u8 = undefined;
     var e_text_buf: [32]u8 = undefined;
-    const s_scope = if (scope_mode <= 1) "%eth0" else "";
-    const e_scope = if (scope_mode == 0) "%eth0" else if (scope_mode == 1) "%eth1" else "";
+    const s_scope = if (scope_mode <= 1) "%lo" else "";
+    const e_scope = if (scope_mode == 0) "%lo" else if (scope_mode == 1) "%2" else "";
     const s_text = std.fmt.bufPrint(&s_text_buf, "{s}{s}", .{ fmtV4(&sb, start), s_scope }) catch unreachable;
     const e_text = if (mix) "::1" else std.fmt.bufPrint(&e_text_buf, "{s}{s}", .{ fmtV4(&eb, end), e_scope }) catch unreachable;
 
     var list: List = .empty;
     defer freeList(gpa, &list);
-    const result = generate.addRange(gpa, &list, s_text, e_text);
+    var d: generate.Diagnostic = .{};
+    const result = generate.addRange(gpa, &list, s_text, e_text, null, &d);
     const count: u64 = if (end >= start) @as(u64, end) - start + 1 else 0;
-    const want: ?Error = if (scope_mode == 1 and !mix) error.ScopeMismatch else if (mix) (if (scope_mode == 1) error.ScopeMismatch else if (scope_mode == 0) error.ScopeMismatch else error.MixedFamilies) else if (scope_mode == 0) error.InvalidScope else if (count > generate.max_generate) error.TooManyTargets else null;
+    // A scoped IPv4 start does not parse; an IPv6 end has the wrong family.
+    const want: ?Error = if (scope_mode <= 1) error.InvalidAddress else if (mix) error.FamilyMismatch else if (count > generate.max_generate) error.TooManyTargets else null;
     try expectOutcome(result, want);
     if (want != null) return;
     if (end < start) {
@@ -240,15 +274,17 @@ fn range6(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     var eb: [48]u8 = undefined;
     var s_text_buf: [64]u8 = undefined;
     var e_text_buf: [64]u8 = undefined;
-    const s_scope = if (scope_mode <= 1) "%eth0" else "";
-    const e_scope = if (scope_mode == 0) "%eth0" else if (scope_mode == 1) "%eth1" else "";
+    const s_scope = if (scope_mode <= 1) "%lo" else "";
+    const e_scope = if (scope_mode == 0) "%lo" else if (scope_mode == 1) "%2" else "";
     const s_text = std.fmt.bufPrint(&s_text_buf, "{s}{s}", .{ fmtV6(&sb, start), s_scope }) catch unreachable;
     const e_text = if (mix) "10.0.0.1" else std.fmt.bufPrint(&e_text_buf, "{s}{s}", .{ fmtV6(&eb, end), e_scope }) catch unreachable;
 
     var list: List = .empty;
     defer freeList(gpa, &list);
-    const result = generate.addRange(gpa, &list, s_text, e_text);
-    const want: ?Error = if (scope_mode == 1) error.ScopeMismatch else if (mix) (if (scope_mode == 0) error.ScopeMismatch else error.MixedFamilies) else if (end >= start and end - start >= generate.max_generate) error.TooManyTargets else null;
+    var d: generate.Diagnostic = .{};
+    const result = generate.addRange(gpa, &list, s_text, e_text, null, &d);
+    // Scopes are compared before the end is parsed.
+    const want: ?Error = if (scope_mode == 1) error.ScopeMismatch else if (mix) (if (scope_mode == 0) error.ScopeMismatch else error.FamilyMismatch) else if (end >= start and end - start >= generate.max_generate) error.TooManyTargets else null;
     try expectOutcome(result, want);
     if (want != null) return;
     if (end < start) {
@@ -287,7 +323,8 @@ test "fuzz harness: generate reaches every branch in 500 seeds" {
         "err_addr",
         "err_mask",
         "err_toomany",
-        "err_mixed",
+        "err_family",
+        "err_usage",
         "err_scope",
         "range4_empty",
         "range6_empty",

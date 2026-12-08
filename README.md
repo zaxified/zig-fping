@@ -286,7 +286,7 @@ Or directly with your own Zig 0.17.1 or later:
 zig build -Doptimize=ReleaseSafe       # library + zfping (shipped build mode)
 zig build test -Doptimize=ReleaseSafe  # unit tests
 sh test/functional.sh                  # functional suite (isolated user+net namespace)
-sh test/golden.sh ./zig-out/bin/zfping "$(sh scripts/fping-ref.sh)"  # byte-diff against fping 5.5 (built locally)
+sh test/golden.sh ./zig-out/bin/zfping "$(sh scripts/fping-ref.sh)"  # byte-diff against fping 5.6 (built locally)
 sh test/golden.sh ./zig-out/bin/zfping "$(sh scripts/fping-ref.sh dev)"  # against the pinned upstream develop (needs autotools)
 sh test/golden.sh                      # byte-diff against an installed reference fping (5.1 skips v5.5 scenarios)
 ```
