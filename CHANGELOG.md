@@ -55,6 +55,26 @@ Behaviour fixes ported from upstream:
   `Pinger.openSocket(family)` opens a socket ahead of `prepare()`, which
   closes it again if no target needs that family (`6e7c2a0`).
 
+- Duplicate replies are reported for fping's whole sequence-map window,
+  `--seqmap-timeout` (default 10 s from the send), which zfping accepted
+  but ignored (listed as a known divergence since 0.1.0, on the wrong
+  assumption that it had no visible effect): it forgot an answered probe at the next timeout check, so
+  later copies of its reply went unreported (on a link duplicating every
+  packet, fping printed three `duplicate for [0]` lines per target, zfping
+  usually none). Within the window an ICMP error is also attributed after
+  its probe timed out, a late reply to a timed-out probe is discarded, and
+  in the default mode a late reply to an earlier retry of an answered
+  target marks that retry, so its own copies are duplicates — all as in
+  fping. A reply later than `--seqmap-timeout` is not matched at all.
+  Where fping exits with `not enough sequence numbers available` (more
+  than 65535 probes within one window), zfping reuses the oldest resolved
+  sequence numbers instead. Library: `Config.seqmap_timeout_ns`;
+  `SeqMap` keeps resolved slots (`timed_out`, `lookup`). The functional
+  suite checks the duplicate count under netem `duplicate`, and CI loads
+  `sch_netem` so its netem scenarios run there too.
+- `-g` no longer leaks the name it just formatted when the list cannot
+  grow (out of memory).
+
 - A SIGQUIT snapshot appears as soon as the signal arrives, not with the
   next probe outcome (up to `-p`/`-t` later), and under `-Q` it no longer
   resets the interval counters (`24bf78f`). `-Q` reports are now printed

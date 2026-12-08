@@ -139,6 +139,27 @@ if tc qdisc add dev lo root netem delay 30ms 2>/dev/null; then
     tc qdisc del dev lo root
 fi
 
+# Duplicates (fping's seqmap window): every packet on lo is duplicated and
+# each copy delayed 1..79 ms, so a request yields four replies spread over
+# ~160 ms: one answer, three "duplicate for [0]" lines. The silent target
+# keeps the loop running long enough to see them all; zfping used to forget
+# an answered probe at its next timeout check and lose most of them.
+if tc qdisc add dev lo root netem duplicate 100% delay 40ms 39ms 2>/dev/null; then
+    out=$("$Z" -t 1500 -r 0 127.0.0.1 127.0.0.2 192.0.2.9 2>&1)
+    n1=$(echo "$out" | grep -c '^127\.0\.0\.1 : duplicate for \[0\]')
+    n2=$(echo "$out" | grep -c '^127\.0\.0\.2 : duplicate for \[0\]')
+    if [ "$n1" = 3 ] && [ "$n2" = 3 ]; then
+        echo "ok: netem duplicates reported within the seqmap window"
+    else
+        echo "FAIL: netem duplicates: expected 3 per target, got $n1 and $n2"
+        echo "$out" | sed 's/^/    /'
+        fails=$((fails+1))
+    fi
+    tc qdisc del dev lo root
+else
+    echo "SKIP: netem scenarios (no sch_netem on the host)"
+fi
+
 # ICMP errors on DGRAM sockets (library option icmp_errors_dgram). A nested
 # "router" namespace (same technique as test/golden.sh) answers probes with
 # real ICMP unreachable errors; the driver must report them from the router

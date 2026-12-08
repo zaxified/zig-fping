@@ -94,21 +94,41 @@ fn generateHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     try range6(S, src, gpa);
 }
 
+/// Allocations one raw check may make. A mutated spec can be a valid prefix
+/// of up to max_generate targets (`/+16`, `/ 15`: fping's strtoul_strict
+/// takes those), each a separate allocation, which under the debug
+/// allocator takes seconds; past the budget the generator sees
+/// OutOfMemory, which also exercises its cleanup on that path.
+const raw_alloc_budget = 512;
+
 /// No oracle beyond "no crash, no leak, a known error": the text is a CIDR as
 /// a whole, and a range split at its first space (else at `split_hint`).
 fn checkRaw(gpa: std.mem.Allocator, text: []const u8, split_hint: usize, family: ?generate.Family) !void {
     var d: generate.Diagnostic = .{};
+    var capped: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = raw_alloc_budget });
+    const a = capped.allocator();
     var list: List = .empty;
-    defer freeList(gpa, &list);
-    generate.addCidr(gpa, &list, text, family, &d) catch |e| try note(e);
+    defer freeList(a, &list);
+    generate.addCidr(a, &list, text, family, &d) catch |e| try noteCapped(e, &capped);
     // The reported address is always a slice of the input.
     if (d.addr.len > 0) try std.testing.expect(isSliceOf(d.addr, text));
+    capped = .init(gpa, .{ .fail_index = raw_alloc_budget });
     var list2: List = .empty;
-    defer freeList(gpa, &list2);
+    defer freeList(a, &list2);
     const at = std.mem.findScalar(u8, text, ' ');
     const first = text[0 .. at orelse split_hint];
-    const second = text[if (at) |a| a + 1 else split_hint..];
-    generate.addRange(gpa, &list2, first, second, family, &d) catch |e| try note(e);
+    const second = text[if (at) |pos| pos + 1 else split_hint..];
+    generate.addRange(a, &list2, first, second, family, &d) catch |e| try noteCapped(e, &capped);
+}
+
+/// OutOfMemory from the allocation budget is expected; anything else is
+/// noted as usual.
+fn noteCapped(e: Error, capped: *const std.testing.FailingAllocator) !void {
+    if (e == error.OutOfMemory and capped.has_induced_failure) {
+        fuzz_driver.hit("raw_capped");
+        return;
+    }
+    try note(e);
 }
 
 fn isSliceOf(part: []const u8, whole: []const u8) bool {

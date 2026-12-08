@@ -116,8 +116,12 @@ Fill the ping payload with random data (to defeat link-layer compression).
 Set the source address of outgoing probes.
 .TP
 .BI \-\-seqmap\-timeout= MSEC
-Accepted for fping compatibility; this port frees sequence slots when the
-probe timeout fires, so the option has no observable effect.
+How long after sending a probe its sequence number still maps to it
+(default: 10000). Within this window a further reply to an answered probe is
+reported as a duplicate and an ICMP error is attributed to its probe; a
+reply arriving later is ignored. Unlike fping, which exits with "not enough
+sequence numbers available" when more than 65535 probes fall into one
+window, zfping then reuses the oldest resolved sequence numbers.
 .TP
 .BI \-t\  MSEC \fR,\ \fB\-\-timeout= MSEC
 Initial per-probe timeout in milliseconds (default: 500; in loop/count modes

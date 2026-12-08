@@ -61,7 +61,7 @@ const usage_text =
     \\   -r, --retry=N      number of retries (default: 3)
     \\   -R, --random       random packet data (to foil link data compression)
     \\   -S, --src=IP       set source address
-    \\       --seqmap-timeout=MSEC accepted for fping compatibility (no observable effect, see docs)
+    \\       --seqmap-timeout=MSEC sequence number mapping timeout (default: 10000 ms)
     \\   -t, --timeout=MSEC individual target initial timeout (default: 500 ms,
     \\                      except with -l/-c/-C, where it's the -p period up to 2000 ms)
     \\       --check-source discard replies not from target address
@@ -165,6 +165,7 @@ pub fn main(init: std.process.Init) !void {
         .random_payload = opts.random_data,
         .icmp_timestamp = opts.icmp_timestamp,
         .check_source = opts.check_source,
+        .seqmap_timeout_ns = opts.seqmap_timeout_ns,
         .recv_dst = opts.print_reply_dst,
         .ttl = if (opts.ttl) |t| @intCast(t) else null, // <= 255 (validate)
         .tos = opts.tos,

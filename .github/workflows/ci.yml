@@ -72,6 +72,12 @@ jobs:
       - name: Allow unprivileged user namespaces
         run: if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
 
+      # The functional suite's netem scenarios (latency, duplicated
+      # replies) need sch_netem, which a namespace cannot load itself. Not
+      # every runner kernel ships it; the suite prints a SKIP line then.
+      - name: Load the netem qdisc
+        run: sudo modprobe sch_netem || echo "sch_netem unavailable"
+
       # Same entry point as local development: scripts/test.sh runs
       # fmt --check, build, unit tests, the namespaced functional suite
       # and the golden-diff comparison against the reference fping.

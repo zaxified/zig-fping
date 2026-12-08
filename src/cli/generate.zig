@@ -116,6 +116,7 @@ fn appendV4(gpa: std.mem.Allocator, list: *std.ArrayList([]const u8), value: u32
     var bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &bytes, value, .big);
     const text = try gpa.print("{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
+    errdefer gpa.free(text);
     try list.append(gpa, text);
 }
 
@@ -132,6 +133,7 @@ fn appendV6(gpa: std.mem.Allocator, list: *std.ArrayList([]const u8), value: u12
     fping.netutil.formatIp6(&bytes, &w) catch unreachable; // 39 bytes at most
     if (scope.len > 0 and w.buffered().len + scope.len + 1 > name_buf_len) return error.ScopeTooLong;
     const full = try gpa.print("{s}{s}", .{ w.buffered(), scope });
+    errdefer gpa.free(full);
     try list.append(gpa, full);
 }
 
@@ -428,6 +430,29 @@ test "errors follow fping 5.6 add_cidr/add_range order and messages" {
     try expectMessage(.range, error.TooManyTargets, d, "fping: -g parameter generates too many addresses\n");
     try expectMessage(.range, error.ScopeMismatch, d, "fping: different scopes for start and end addresses\n");
     try expectMessage(.range, error.ScopeTooLong, d, "fping: scope identifier is too long\n");
+}
+
+test "out of memory mid-generation leaks nothing" {
+    // Fail each allocation in turn (a name or the list growth) until the
+    // generation fits; every earlier attempt must report OutOfMemory and
+    // leave nothing behind (the testing allocator checks).
+    for ([_][]const u8{ "10.0.0.0/29", "2001:db8::%lo/125" }) |spec| {
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            var fa: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = i });
+            const gpa = fa.allocator();
+            var list: std.ArrayList([]const u8) = .empty;
+            defer freeList(gpa, &list);
+            var d: Diagnostic = .{};
+            addCidr(gpa, &list, spec, null, &d) catch |e| {
+                try std.testing.expectEqual(error.OutOfMemory, e);
+                continue;
+            };
+            try std.testing.expect(!fa.has_induced_failure);
+            break;
+        }
+        try std.testing.expect(i > 6); // at least one name each plus the list
+    }
 }
 
 test "a scope that overflows fping's 100-byte name buffer is too long" {

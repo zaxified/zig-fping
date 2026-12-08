@@ -16,11 +16,12 @@
 //! address family), not in file descriptors — so the loop waits with ppoll
 //! on at most two sockets.
 //!
-//! Sequence slots are released when the probe resolves (reply or timeout);
-//! fping instead keeps seqmap entries for --seqmap-timeout but discards
-//! late replies anyway (fping issue #32), so observable behaviour matches.
-//! Duplicate replies are counted while the answered slot is still queued
-//! (i.e. until its timeout event is lazily purged).
+//! Sequence slots stay readable for `Config.seqmap_timeout_ns` after the
+//! probe was sent (fping --seqmap-timeout, default 10 s), answered or not:
+//! within that window a further reply to an answered probe is a duplicate,
+//! a reply after the probe timed out is discarded (fping issue #32), and an
+//! ICMP error is still attributed. Resolved slots are reused oldest-first
+//! when the sequence space wraps, so only outstanding probes can exhaust it.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -62,6 +63,11 @@ pub const Config = struct {
     jitter_ns: u64 = 0,
     /// Hard cap on outstanding probes. Must be < 65536 (sequence space).
     max_inflight: u32 = 4096,
+    /// How long after sending a probe its sequence number still maps to it
+    /// (fping --seqmap-timeout): the window in which duplicate replies are
+    /// reported and ICMP errors attributed. A reply is also only accepted
+    /// within it, as in fping.
+    seqmap_timeout_ns: u64 = 10 * std.time.ns_per_s,
     /// Minimum gap between sends into the same subnet (/24 IPv4, /64 IPv6).
     /// 0 = off.
     subnet_gap_ns: u64 = 0,
@@ -523,8 +529,8 @@ pub const Pinger = struct {
         self.ping_q.items.len = 0;
         self.timeout_q.items.len = 0;
         self.inflight = 0;
-        // Slots may still be occupied when the previous round ended early
-        // (stop(), or answered slots whose events were never purged).
+        // Slots of the previous round (resolved ones kept for the duplicate
+        // window, or outstanding ones after stop()) do not carry over.
         self.seqmap.clear();
         self.subnet_last.clearRetainingCapacity();
         self.stop_requested.store(false, .monotonic);
@@ -588,11 +594,10 @@ pub const Pinger = struct {
     }
 
     /// Process every due timeout event. Events whose probe was already
-    /// answered are purged lazily regardless of their time, so they neither
+    /// answered are dropped lazily regardless of their time, so they neither
     /// extend the next wait nor keep the round alive (fping removes them
-    /// eagerly on reply, which a binary heap cannot do cheaply). Duplicate
-    /// replies are therefore only counted while the answered slot is still
-    /// queued.
+    /// eagerly on reply, which a binary heap cannot do cheaply). The slot
+    /// itself stays for the duplicate window.
     fn fireTimeouts(self: *Pinger, now: i64) RunError!void {
         while (self.timeout_q.peek()) |ev| {
             if (self.seqmap.fetch(ev.seq)) |entry| {
@@ -603,11 +608,9 @@ pub const Pinger = struct {
                         try self.handleTimeout(ev, now);
                         continue;
                     }
-                    // Answered: this event owns the slot — release it.
-                    self.seqmap.release(ev.seq);
                 }
             }
-            // Released, reused or just-released slot: drop the stale event.
+            // Answered, released or reused slot: drop the stale event.
             _ = self.timeout_q.pop();
         }
     }
@@ -814,13 +817,13 @@ pub const Pinger = struct {
     fn handleTimeout(self: *Pinger, ev: Event, now: i64) RunError!void {
         // The slot may have been reused; only a live entry that still
         // matches this event belongs to it.
-        const entry = self.seqmap.fetch(ev.seq) orelse return;
+        const entry = self.seqmap.fetchPtr(ev.seq) orelse return;
         if (entry.target != ev.target or entry.probe != ev.probe) return;
-        self.seqmap.release(ev.seq);
-
-        // Probe already resolved by a reply; the slot was only kept for
-        // duplicate detection.
-        if (entry.answered) return;
+        // Probe already resolved by a reply.
+        if (entry.answered or entry.timed_out) return;
+        // The slot stays for the window: a late reply is then recognised
+        // (and discarded) instead of being mistaken for a stranger's.
+        entry.timed_out = true;
 
         const t = &self.targets.items[ev.target];
         t.pending -= 1;
@@ -852,7 +855,7 @@ pub const Pinger = struct {
                 // RAW sockets see every echo reply on the host; DGRAM sockets
                 // are already filtered by the kernel.
                 if (sock.kind == .raw and r.ident != sock.ident) return;
-                const entry = self.seqmap.fetchPtr(r.seq) orelse return;
+                const entry = self.seqmap.lookup(r.seq, recv_mono_ns, self.cfg.seqmap_timeout_ns) orelse return;
                 const t = &self.targets.items[entry.target];
                 if (t.addr.family() != fam) return;
 
@@ -883,6 +886,15 @@ pub const Pinger = struct {
                 if (entry.answered) {
                     t.stats.duplicates +|= 1;
                     self.emit(entry.target, entry.probe, .{ .duplicate = reply_info });
+                    return;
+                }
+                if (entry.timed_out) {
+                    // fping: in the default mode the retries of a target
+                    // share one result, so once the target is answered a
+                    // late reply to an earlier retry is swallowed but marks
+                    // its slot (its own copies are then duplicates). Any
+                    // other late reply is discarded (fping issue #32).
+                    if (self.cfg.mode == .alive and t.stats.recv > 0) entry.answered = true;
                     return;
                 }
                 entry.answered = true;
@@ -922,7 +934,9 @@ pub const Pinger = struct {
         from: Socket.RecvInfo.SrcAddr,
     ) void {
         if (orig_ident != sock.ident) return;
-        const entry = self.seqmap.fetch(orig_seq) orelse return;
+        // Like a reply: attributed within the window, also after the probe
+        // resolved (fping prints errors for timed-out probes too).
+        const entry = self.seqmap.lookup(orig_seq, monoNow(), self.cfg.seqmap_timeout_ns) orelse return;
         // Informational only; the probe is resolved by its timeout
         // (fping semantics).
         self.targets.items[entry.target].stats.icmp_errors += 1;
@@ -1486,16 +1500,88 @@ test "engine: reply, duplicate and late reply lifecycle of one slot" {
     try std.testing.expectEqual(@as(usize, 1), rec.count(.duplicate));
     try std.testing.expectEqual(@as(u32, 0), p.inflight);
 
-    // The timeout event of the answered slot releases it silently ...
+    // The timeout event of the answered slot is dropped silently; the slot
+    // stays for fping's seqmap window ...
     try p.fireTimeouts(t0 + 1000 * ms);
-    try std.testing.expectEqual(@as(?SeqMap.Entry, null), p.seqmap.fetch(seq));
+    try std.testing.expect(p.seqmap.fetch(seq).?.answered);
     try std.testing.expectEqual(@as(usize, 0), p.timeout_q.items.len);
     try std.testing.expectEqual(@as(usize, 0), rec.count(.timeout));
 
-    // ... after which a late reply is ignored altogether.
+    // ... so a copy arriving after the timeout is still a duplicate ...
     p.handleReply(.v4, .{ .packet = pkt }, t0 + 1001 * ms);
+    try std.testing.expectEqual(@as(u32, 2), p.stats(id).duplicates);
+    try std.testing.expectEqual(@as(usize, 3), rec.n);
+
+    // ... until the window (10 s from the send) has passed.
+    p.handleReply(.v4, .{ .packet = pkt }, t0 + 9999 * ms);
+    try std.testing.expectEqual(@as(u32, 3), p.stats(id).duplicates);
+    p.handleReply(.v4, .{ .packet = pkt }, t0 + 10_000 * ms);
+    try std.testing.expectEqual(@as(u32, 3), p.stats(id).duplicates);
+    try std.testing.expectEqual(@as(usize, 4), rec.n);
+}
+
+test "engine: --seqmap-timeout sets the duplicate window" {
+    var rec: Rec = .{};
+    var p = try testPinger(&rec, .{ .seqmap_timeout_ns = 50 * ms });
+    defer testDeinit(&p);
+    const id = try p.addTarget("192.0.2.1");
+    const t0 = monoNow();
+    const seq = try sendProbe(&p, id, 0, t0);
+    var buf: [icmp.echo_header_len]u8 = undefined;
+    const pkt = echoReply(&buf, 0x1234, seq);
+    p.handleReply(.v4, .{ .packet = pkt }, t0 + 3 * ms);
+    p.handleReply(.v4, .{ .packet = pkt }, t0 + 49 * ms);
+    p.handleReply(.v4, .{ .packet = pkt }, t0 + 50 * ms);
+    try std.testing.expectEqual(@as(u32, 1), p.stats(id).recv);
     try std.testing.expectEqual(@as(u32, 1), p.stats(id).duplicates);
-    try std.testing.expectEqual(@as(usize, 2), rec.n);
+    // fping applies the window to the first reply as well: a reply later
+    // than --seqmap-timeout is not matched at all, even before -t expires.
+    var q = try testPinger(&rec, .{ .seqmap_timeout_ns = 50 * ms, .timeout_ns = 500 * ms });
+    defer testDeinit(&q);
+    const id2 = try q.addTarget("192.0.2.1");
+    const seq2 = try sendProbe(&q, id2, 0, t0);
+    q.handleReply(.v4, .{ .packet = echoReply(&buf, 0x1234, seq2) }, t0 + 60 * ms);
+    try std.testing.expectEqual(@as(u32, 0), q.stats(id2).recv);
+}
+
+test "engine: late replies after a timeout are discarded; in alive mode an answered target marks them" {
+    var rec: Rec = .{};
+    var p = try testPinger(&rec, .{ .mode = .alive, .retries = 1 });
+    defer testDeinit(&p);
+    const id = try p.addTarget("192.0.2.1");
+    const t0 = monoNow();
+    var buf: [icmp.echo_header_len]u8 = undefined;
+    const seq0 = try sendProbe(&p, id, 0, t0);
+    try p.fireTimeouts(t0 + 600 * ms); // attempt 0 times out, retry queued
+    try std.testing.expect(p.seqmap.fetch(seq0).?.timed_out);
+    // Its late reply before the target answered: discarded, not marked.
+    p.handleReply(.v4, .{ .packet = echoReply(&buf, 0x1234, seq0) }, t0 + 601 * ms);
+    try std.testing.expectEqual(@as(u32, 0), p.stats(id).recv);
+    try std.testing.expect(!p.seqmap.fetch(seq0).?.answered);
+
+    const seq1 = try sendProbe(&p, id, 1, t0 + 602 * ms);
+    p.handleReply(.v4, .{ .packet = echoReply(&buf, 0x1234, seq1) }, t0 + 605 * ms);
+    try std.testing.expectEqual(@as(u32, 1), p.stats(id).recv);
+    // Now attempt 0's reply is swallowed but marks the slot (fping: retries
+    // share index 0), so a further copy of it is a duplicate.
+    p.handleReply(.v4, .{ .packet = echoReply(&buf, 0x1234, seq0) }, t0 + 610 * ms);
+    try std.testing.expectEqual(@as(u32, 0), p.stats(id).duplicates);
+    p.handleReply(.v4, .{ .packet = echoReply(&buf, 0x1234, seq0) }, t0 + 611 * ms);
+    try std.testing.expectEqual(@as(u32, 1), p.stats(id).duplicates);
+    try std.testing.expectEqual(@as(u32, 1), p.stats(id).recv);
+
+    // In count mode a timed-out probe's replies are only ever discarded.
+    var q = try testPinger(&rec, .{ .mode = .count, .count = 2 });
+    defer testDeinit(&q);
+    const id2 = try q.addTarget("192.0.2.1");
+    const s0 = try sendProbe(&q, id2, 0, t0);
+    const s1 = try sendProbe(&q, id2, 1, t0);
+    q.handleReply(.v4, .{ .packet = echoReply(&buf, 0x1234, s1) }, t0 + ms);
+    try q.fireTimeouts(t0 + 600 * ms);
+    q.handleReply(.v4, .{ .packet = echoReply(&buf, 0x1234, s0) }, t0 + 601 * ms);
+    q.handleReply(.v4, .{ .packet = echoReply(&buf, 0x1234, s0) }, t0 + 602 * ms);
+    try std.testing.expectEqual(@as(u32, 1), q.stats(id2).recv);
+    try std.testing.expectEqual(@as(u32, 0), q.stats(id2).duplicates);
 }
 
 test "engine: a stale timeout event neither expires nor frees a reused slot" {
@@ -1682,11 +1768,13 @@ test "engine: ICMP error for a live probe is reported, the probe stays pending" 
     try std.testing.expectEqual(before, rec.n);
     try std.testing.expectEqual(@as(u32, 2), p.stats(id).icmp_errors);
 
-    // Once the slot is released the error is stale.
+    // After the probe timed out the error is still attributed (fping's
+    // seqmap window); there is no live way to move the clock past the 10 s
+    // window here, `seqmap.lookup` is tested for that.
     try p.fireTimeouts(t0 + 1000 * ms);
     p.handleReply(.v4, .{ .packet = errorV4(&buf, 3, 1, 0x1234, seq) }, t0 + 1001 * ms);
-    try std.testing.expectEqual(before + 1, rec.n); // +1: the timeout
-    try std.testing.expectEqual(@as(u32, 2), p.stats(id).icmp_errors);
+    try std.testing.expectEqual(before + 2, rec.n); // the timeout, the error
+    try std.testing.expectEqual(@as(u32, 3), p.stats(id).icmp_errors);
 }
 
 test "engine: ICMPv6 error for a live probe is reported" {
@@ -1850,7 +1938,7 @@ test "embed API: -t 0 times out even on loopback (fping -p 0 -c 1)" {
 // through a redundant guard (fireTimeouts and handleTimeout both check slot
 // ownership) or not at all (dispatchDue gates, failProbe, prepare() resets).
 
-test "engine: fireTimeouts purges an answered slot before its deadline" {
+test "engine: fireTimeouts drops an answered slot's event before its deadline, keeping the slot" {
     var rec: Rec = .{};
     var p = try testPinger(&rec, .{});
     defer testDeinit(&p);
@@ -1860,9 +1948,10 @@ test "engine: fireTimeouts purges an answered slot before its deadline" {
     var buf: [icmp.echo_header_len]u8 = undefined;
     p.handleReply(.v4, .{ .packet = echoReply(&buf, 0x1234, seq) }, t0 + ms);
 
-    // The event is 500 ms away; an answered slot is purged regardless.
+    // The event is 500 ms away; it goes regardless, the slot stays for the
+    // duplicate window.
     try p.fireTimeouts(t0 + 2 * ms);
-    try std.testing.expectEqual(@as(?SeqMap.Entry, null), p.seqmap.fetch(seq));
+    try std.testing.expect(p.seqmap.fetch(seq).?.answered);
     try std.testing.expectEqual(@as(usize, 0), p.timeout_q.items.len);
 }
 
@@ -1885,7 +1974,7 @@ test "engine: a stale timeout never releases an answered slot that was reused" {
     try std.testing.expectEqual(@as(usize, 0), rec.n);
 }
 
-test "engine: handleTimeout on its own ignores a foreign slot and silently frees an answered one" {
+test "engine: handleTimeout on its own ignores a foreign slot and leaves an answered one alone" {
     var rec: Rec = .{};
     var p = try testPinger(&rec, .{});
     defer testDeinit(&p);
@@ -1904,7 +1993,8 @@ test "engine: handleTimeout on its own ignores a foreign slot and silently frees
 
     p.seqmap.fetchPtr(seq).?.answered = true;
     try p.handleTimeout(.{ .time = t0, .target = other, .probe = 0, .seq = seq }, t0);
-    try std.testing.expectEqual(@as(?SeqMap.Entry, null), p.seqmap.fetch(seq));
+    try std.testing.expect(p.seqmap.fetch(seq).?.answered);
+    try std.testing.expect(!p.seqmap.fetch(seq).?.timed_out);
     try std.testing.expectEqual(@as(usize, 0), rec.n);
     try std.testing.expectEqual(@as(u32, 1), p.inflight);
     try std.testing.expectEqual(@as(u16, 1), p.targets.items[other].pending);

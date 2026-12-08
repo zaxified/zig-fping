@@ -2,10 +2,14 @@
 //! pair it was sent for, plus the transmit timestamp used for RTT.
 //!
 //! Sequence numbers are handed out round-robin from a fixed table of 65536
-//! slots (same approach as fping's seqmap.c). A slot is freed explicitly by
-//! the engine on reply, timeout, or send error, so exhaustion can only occur
-//! when more than 65535 probes are genuinely outstanding — the engine's
-//! in-flight cap must stay below that.
+//! slots (same approach as fping's seqmap.c). A resolved slot (answered or
+//! timed out) stays readable for fping's --seqmap-timeout window, so later
+//! copies of a reply are still recognised as duplicates; `lookup` applies
+//! that window. `add` reuses resolved slots in round-robin (oldest-first)
+//! order even inside the window, where fping exits with "not enough
+//! sequence numbers available", so exhaustion can only occur when more
+//! than 65535 probes are genuinely outstanding — the engine's in-flight cap
+//! must stay below that.
 
 const std = @import("std");
 
@@ -15,9 +19,16 @@ pub const Entry = struct {
     target: u32,
     probe: u16,
     sent_ns: i64,
-    /// Set when the first reply arrives; the slot stays reserved until its
-    /// timeout event fires so further replies can be counted as duplicates.
+    /// Set when the first reply arrives; further replies within the
+    /// window are duplicates.
     answered: bool = false,
+    /// Set when the probe's timeout fired without a reply; a late reply is
+    /// discarded (fping issue #32).
+    timed_out: bool = false,
+
+    fn resolved(e: Entry) bool {
+        return e.answered or e.timed_out;
+    }
 };
 
 const SeqMap = @This();
@@ -36,10 +47,12 @@ pub fn deinit(self: *SeqMap, gpa: std.mem.Allocator) void {
     self.* = undefined;
 }
 
-/// Reserve the next sequence number for a probe.
+/// Reserve the next sequence number for a probe. The slot may still hold a
+/// resolved probe (kept for the duplicate window); only an outstanding one
+/// blocks it.
 pub fn add(self: *SeqMap, target: u32, probe: u16, sent_ns: i64) error{Exhausted}!u16 {
     const seq = self.next;
-    if (self.slots[seq] != null) return error.Exhausted;
+    if (self.slots[seq]) |e| if (!e.resolved()) return error.Exhausted;
     self.slots[seq] = .{ .target = target, .probe = probe, .sent_ns = sent_ns };
     self.next = seq +% 1;
     return seq;
@@ -55,6 +68,14 @@ pub fn fetch(self: *const SeqMap, seq: u16) ?Entry {
 /// Mutable lookup (for marking a slot answered).
 pub fn fetchPtr(self: *SeqMap, seq: u16) ?*Entry {
     return if (self.slots[seq]) |*e| e else null;
+}
+
+/// fping's seqmap_fetch(): the slot of a received reply or ICMP error, or
+/// null when it is free or was sent `window_ns` or longer before `now`.
+pub fn lookup(self: *SeqMap, seq: u16, now: i64, window_ns: u64) ?*Entry {
+    const e = self.fetchPtr(seq) orelse return null;
+    if (now - e.sent_ns >= window_ns) return null;
+    return e;
 }
 
 /// Release a slot. Idempotent.
@@ -84,6 +105,30 @@ test "round-robin add/fetch/release" {
     map.release(s0);
     try std.testing.expectEqual(@as(?Entry, null), map.fetch(s0));
     map.release(s0); // idempotent
+}
+
+test "lookup applies the window; add reuses resolved slots, never outstanding ones" {
+    var map = try SeqMap.init(std.testing.allocator);
+    defer map.deinit(std.testing.allocator);
+    const window: u64 = 10_000;
+    const seq = try map.add(1, 0, 1000);
+    try std.testing.expect(map.lookup(seq, 1000 + 9_999, window) != null);
+    try std.testing.expectEqual(@as(?*Entry, null), map.lookup(seq, 1000 + 10_000, window));
+    try std.testing.expectEqual(@as(?*Entry, null), map.lookup(seq +% 1, 1000, window));
+
+    // Fill the table: every slot outstanding, the wrap is exhausted.
+    var i: u32 = 1;
+    while (i < capacity) : (i += 1) _ = try map.add(i, 0, 1000);
+    try std.testing.expectError(error.Exhausted, map.add(99, 0, 2000));
+    // Answered and timed-out slots are taken over, still inside the window.
+    map.fetchPtr(0).?.answered = true;
+    try std.testing.expectEqual(@as(u16, 0), try map.add(99, 0, 2000));
+    try std.testing.expect(!map.fetch(0).?.answered);
+    try std.testing.expectError(error.Exhausted, map.add(98, 0, 2000));
+    map.fetchPtr(1).?.timed_out = true;
+    try std.testing.expectEqual(@as(u16, 1), try map.add(98, 0, 2000));
+    try std.testing.expectEqual(@as(u32, 98), map.fetch(1).?.target);
+    try std.testing.expect(!map.fetch(1).?.timed_out);
 }
 
 test "exhaustion when slot still occupied after wrap" {

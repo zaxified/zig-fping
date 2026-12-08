@@ -36,6 +36,7 @@ pub const Options = struct {
     src_addr: ?[]const u8 = null, // -S
     timeout_ns: ?u64 = null, // -t (null = fping auto-tuning)
     check_source: bool = false, // --check-source
+    seqmap_timeout_ns: u64 = 10 * std.time.ns_per_s, // --seqmap-timeout
     icmp_timestamp: bool = false, // --icmp-timestamp
 
     // Output
@@ -282,10 +283,7 @@ fn applyLong(o: *Options, name: []const u8, val: []const u8, diag: *Diagnostic) 
     } else if (std.mem.eql(u8, name, "src")) {
         o.src_addr = val;
     } else if (std.mem.eql(u8, name, "seqmap-timeout")) {
-        // Accepted for compatibility; this port frees sequence slots when
-        // the probe timeout fires, so there is no separate seqmap window
-        // (see pinger.zig module docs).
-        _ = try parseMs(val);
+        o.seqmap_timeout_ns = try parseMs(val);
     } else if (std.mem.eql(u8, name, "timeout")) {
         try applyShortValue(o, 't', val, diag);
     } else if (std.mem.eql(u8, name, "check-source")) {
