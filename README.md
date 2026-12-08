@@ -120,8 +120,8 @@ cycle of 10k checks per 5 minutes uses well under 1% of that.
 zig fetch --save git+https://github.com/zaxified/zig-fping
 ```
 
-`main` follows the current Zig release. **v0.2.2** is the latest release
-(`#v0.2.2` pins it) and requires **Zig 0.17.1** or later: 0.17.0 miscompiles
+`main` follows the current Zig release. **v0.3.0** is the latest release
+(`#v0.3.0` pins it; fping 5.6 compatible) and requires **Zig 0.17.1** or later: 0.17.0 miscompiles
 signed-to-narrower-unsigned `@intCast` in optimized builds
 (ziglang/zig#37131), so the package refuses to build with it; v0.2.0 and
 v0.2.1 are the Zig 0.17.0 releases. **v0.1.3 is the last release for
@@ -288,7 +288,7 @@ zig build test -Doptimize=ReleaseSafe  # unit tests
 sh test/functional.sh                  # functional suite (isolated user+net namespace)
 sh test/golden.sh ./zig-out/bin/zfping "$(sh scripts/fping-ref.sh)"  # byte-diff against fping 5.6 (built locally)
 sh test/golden.sh ./zig-out/bin/zfping "$(sh scripts/fping-ref.sh dev)"  # against the pinned upstream develop (needs autotools)
-sh test/golden.sh                      # byte-diff against an installed reference fping (5.1 skips v5.5 scenarios)
+sh test/golden.sh                      # byte-diff against an installed reference fping (5.1 skips v5.5/v5.6 scenarios)
 ```
 
 The GitHub release workflow runs the same `scripts/release.sh`, so local

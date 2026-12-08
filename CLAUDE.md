@@ -34,7 +34,9 @@ one network branch causes false DOWN states.
   fixes, golden vs fping 5.5, fuzz driver, API hardening, `fping-watch`
   example), **v0.2.1** (2026-10-28, fping-watch 1.0.0 as a .deb; no library
   change), **v0.2.2** (2026-11-07, Zig 0.17.1 required; IPv6 targets with an
-  IPv4 tail, glibc `inet_ntop` IPv6 output). See CHANGELOG.md.
+  IPv4 tail, glibc `inet_ntop` IPv6 output), **v0.3.0** (2026-12-08, fping
+  5.6 compatible: `--frag`, `--print-reply-dst`, single-stack hosts, the
+  seqmap duplicate window). See CHANGELOG.md.
 - `fping-watch` left this repository on 2026-10-31: it continues as
   **zpinger**, its own repository owned by the CML session (`~/CML`). This
   repo is the fping port only (and inspiration for zig-libs modules); do not
@@ -49,20 +51,28 @@ v5.4: 2025-08-19, v5.3: 2025-01-02).
 
 Two pins are maintained here:
 
-- **Ported-from commit**: `6e3220e304655c9b826d104d4ed2e08f303ef716`
-  (fping develop, 2026-11-29; v5.6-rc1 + 2) — how far develop has been *reviewed*. Advances
+- **Ported-from commit**: `5c36bb2641781c79052b63405e8f8e8ba9ed09ae`
+  (fping v5.6, 2026-12-08) — how far develop has been *reviewed*. Advances
   on every review round, even when nothing gets ported.
-- **Compatible-with release**: `v5.5` — the newest fping *release* whose CLI
+- **Compatible-with release**: `v5.6` — the newest fping *release* whose CLI
   and output surface zfping fully implements.
 
 `scripts/fping-ref.sh dev` builds the Ported-from commit (its `DEV_COMMIT`
 must equal the pin above) for the golden suite's newer-than-release block;
-CI requires it (`FPING_REF_DEV=require`), locally it needs autotools.
+CI requires it (`FPING_REF_DEV=require`), locally it needs autotools. While
+the pin is the release commit itself (`RELEASE_COMMIT` in that script), it
+returns the release binary and `scripts/test.sh` skips the duplicate run.
 
-2026-12-02 (owner): fping 5.6-rc1's CLI/output changes were ported ahead of
-the final 5.6 (the rc froze their names). zig-fping releases only after
-fping 5.6 final: then build the tarball reference, re-run the golden suite,
-re-check the names, and bump Compatible-with to `v5.6`.
+2026-12-08: fping 5.6 released with no source change since the reviewed
+rc1+2 (`6e3220e`); the 5.6-rc1 port, `1d5795c` (single-stack hosts) and the
+seqmap duplicate window went into zig-fping 0.3.0.
+
+Parity rule (owner, 2026-12-08): every upstream behaviour fix is ported and
+every known behavioural difference is closed in the current round — "rare"
+or "low priority" is no reason to defer. zfping behaves the same as fping
+or better; a documented divergence is acceptable only when matching would
+need libc or ours is demonstrably better. Only new CLI options and output
+formats wait for a release tag (table below).
 
 ### Porting policy
 
@@ -157,14 +167,14 @@ $ZIG build                 # library + zfping CLI
 $ZIG build test            # unit tests
 sh test/functional.sh      # functional suite (isolated user+net namespace)
 sh test/golden.sh [zfping] [fping]  # byte-diff against a reference fping
-scripts/fping-ref.sh       # builds the fping 5.5 golden reference (cached in .zig-cache)
+scripts/fping-ref.sh       # builds the fping 5.6 golden reference (cached in .zig-cache)
 scripts/netns-run CMD      # double user namespace: lo up, ICMP sockets, no CAP_NET_RAW
 ```
 
 `scripts/test.sh` runs the unit tests through `scripts/netns-run` (live-socket
 tests must run, not skip; it fails on any skip beyond the 4 intended
-fuzz-driver skips) and the golden suite against fping 5.5 (the
-Compatible-with release, v5.5-only scenarios gated on the reference version)
+fuzz-driver skips) and the golden suite against fping 5.6 (the
+Compatible-with release, v5.5/v5.6 scenarios gated on the reference version)
 and the distro fping 5.1. Mutation testing follows `~/.claude/mutation-testing.md`
 (schemata in a `.zig-cache` copy; last run 2026-10-18: 116/118 killed, the
 2 survivors equivalent).

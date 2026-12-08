@@ -1,14 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — fping 5.6 (2026-12-08)
 
-### Towards fping 5.6
+### fping 5.6
 
-fping tagged `v5.6-rc1` on 2026-11-28. zfping is being aligned with upstream
-`develop` at `6e3220e` (rc1 plus two commits); the release follows the final
-fping 5.6. The golden suite gains a v5.6 block, run in CI against that
-develop commit built from git (`scripts/fping-ref.sh dev`, needs autotools;
-locally it is skipped without them).
+zfping is compatible with fping 5.6 (released 2026-12-08; the
+"Compatible-with release" moves from v5.5). Its CLI/output changes were
+ported from 5.6-rc1 ahead of the release, as the rc froze their names; the
+release changes no source since the reviewed `6e3220e`, and `--frag`,
+`--print-reply-dst`, `--oiface` and the JSON `replyDst` key reached it
+unrenamed. The golden reference is now the 5.6 release tarball
+(`scripts/fping-ref.sh`, SHA256 equal to the GitHub release asset, PGP
+signature checked), and the golden suite gains a v5.6 block.
 
 Behaviour fixes ported from upstream:
 
@@ -131,8 +134,10 @@ Nothing: `--print-reply-dst` (deferred since 0.1.3) shipped in fping
 
 ### Upstream commits reviewed
 
-Reviewed `develop` up to `6e3220e` (2026-11-29, v5.6-rc1 plus two
-commits); the previous pin was `8163e28`. 60 commits touch `src/`/`doc/`.
+Reviewed `develop` up to `5c36bb2` (the v5.6 tag, 2026-12-08); the
+previous pin was `8163e28`. 60 commits touch `src/`/`doc/`; the last two
+(`664c98a` GitHub Actions bump, `5c36bb2` "Prepare 5.6 release") touch
+neither and are n/a.
 
 | upstream | change | disposition |
 | --- | --- | --- |
