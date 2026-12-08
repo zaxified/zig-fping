@@ -86,7 +86,7 @@ fn splitScope(text: []const u8) struct { []const u8, []const u8 } {
 /// interface), and the family checked after the syntax.
 fn parseAddr(text: []const u8, family: ?Family, diag: *Diagnostic) Error!Parsed {
     diag.addr = text;
-    const addr = fping.Addr.parse(text) catch return error.InvalidAddress;
+    const addr = fping.Addr.parseNumericHost(text) catch return error.InvalidAddress;
     if (family) |f| if (addr.family() != f) return error.FamilyMismatch;
     return switch (addr) {
         .v4 => |sa| .{ .v4 = std.mem.readInt(u32, &std.mem.toBytes(sa.addr), .big) },

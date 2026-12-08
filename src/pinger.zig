@@ -228,6 +228,19 @@ pub const Addr = union(icmp.Family) {
         return fromIpAddress(ip);
     }
 
+    /// What getaddrinfo(AI_NUMERICHOST) accepts on glibc, and so what fping
+    /// takes for a numeric target or -g address: IPv4 in every inet_aton
+    /// form ("127.1", "0x7f.1", octal "0177.0.0.1", one 32-bit number;
+    /// `netutil.inetAtonExact`), otherwise an IPv6 address as in `parse`.
+    pub fn parseNumericHost(text: []const u8) ParseError!Addr {
+        if (netutil.inetAtonExact(text)) |bytes|
+            return .{ .v4 = .{ .port = 0, .addr = @bitCast(bytes) } };
+        const addr = try parse(text);
+        // An IPv4 text inet_aton refused ("08.0.0.1") is no address to glibc.
+        if (addr == .v4) return error.InvalidAddress;
+        return addr;
+    }
+
     pub fn fromIpAddress(ip: std.Io.net.IpAddress) Addr {
         return switch (ip) {
             .ip4 => |a| .{ .v4 = .{
@@ -1153,6 +1166,22 @@ test "addr parse and subnet keys" {
     try std.testing.expect(x.subnetKey() != z.subnetKey());
 
     try std.testing.expectError(error.InvalidAddress, Addr.parse("not-an-ip"));
+}
+
+test "parse is inet_pton, parseNumericHost is getaddrinfo(AI_NUMERICHOST)" {
+    // fping parses -S with inet_pton (strict dotted quad) but targets and
+    // -g through getaddrinfo, which takes every inet_aton form.
+    for ([_][]const u8{ "127.1", "0x7f.0.0.1", "0177.0.0.1", "010.0.0.1", "2130706433" }) |s| {
+        try std.testing.expectError(error.InvalidAddress, Addr.parse(s));
+        const a = try Addr.parseNumericHost(s);
+        try std.testing.expect(a == .v4);
+    }
+    try std.testing.expect((try Addr.parseNumericHost("0177.0.0.1")).sameHost(try Addr.parse("127.0.0.1")));
+    try std.testing.expect((try Addr.parseNumericHost("010.0.0.1")).sameHost(try Addr.parse("8.0.0.1")));
+    try std.testing.expect((try Addr.parseNumericHost("::1")).sameHost(try Addr.parse("::1")));
+    try std.testing.expect((try Addr.parseNumericHost("fe80::1%1")).v6.scope_id == 1);
+    for ([_][]const u8{ "08.0.0.1", "1.2.3.256", "127.1%lo", "not-an-ip", "" }) |s|
+        try std.testing.expectError(error.InvalidAddress, Addr.parseNumericHost(s));
 }
 
 test "addr parse accepts IPv6 with an IPv4 tail, formats like inet_ntop" {

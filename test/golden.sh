@@ -26,10 +26,11 @@ if [ -z "$F" ] || [ ! -x "$F" ]; then
 fi
 
 if [ -z "${ZFPING_IN_NS:-}" ]; then
-    if unshare -Urn true 2>/dev/null; then
-        exec env ZFPING_IN_NS=1 unshare -Urn "$0" "$Z" "$F"
+    # A mount namespace too, for the private /etc/hosts below.
+    if unshare -Urnm true 2>/dev/null; then
+        exec env ZFPING_IN_NS=1 unshare -Urnm "$0" "$Z" "$F"
     elif command -v sudo >/dev/null && sudo -n true 2>/dev/null; then
-        exec sudo env ZFPING_IN_NS=1 unshare -n "$0" "$Z" "$F"
+        exec sudo env ZFPING_IN_NS=1 unshare -nm "$0" "$Z" "$F"
     else
         echo "SKIP: cannot create a network namespace" >&2
         exit 0
@@ -176,6 +177,19 @@ golden_loop() {
 
 printf '127.0.0.1\n::1\n' >"$TMP/targets"
 
+# The host's /etc/hosts plus fixed test names, bind-mounted over it in this
+# mount namespace: glibc's files source (which fping reads first) has rules
+# of its own for an IPv4-only lookup, an IPv6 line and alias spelling.
+have_hosts=0
+{ cat /etc/hosts 2>/dev/null; cat <<'HOSTS'
+127.0.0.1 zf-both
+::1 zf-both zf-v6only
+::ffff:127.0.0.3 zf-mapped
+127.0.0.4 zf_under Zf-Alias
+HOSTS
+} >"$TMP/hosts"
+if mount --bind "$TMP/hosts" /etc/hosts 2>/dev/null; then have_hosts=1; fi
+
 golden "alive v4+v6"            full -t 200 127.0.0.1 ::1
 golden "unreachable"            full -r 0 -t 100 192.0.2.9
 golden "mixed alive/unreach"    full -r 0 -t 100 127.0.0.1 192.0.2.9
@@ -222,11 +236,35 @@ golden "-g unknown scope"       full -g fe80::1%no-such-if/127
 golden "-g mask with +"         full -g 127.0.0.0/+31 -r 0 -t 100
 golden "-4 IPv6 literal"        full -4 -t 100 ::1
 golden "-6 IPv4 literal"        full -6 -t 100 127.0.0.1
+# Numeric targets are parsed by getaddrinfo, which takes every inet_aton
+# form (shorthand, hex, octal, one number); -g too; -S uses inet_pton.
+golden "inet_aton forms -A"     full -A -t 200 127.1 0x7f.0.0.1 0177.0.0.1 2130706433
+golden "inet_aton names kept"   full -t 200 127.1 0x7f.1
+golden "octal is not decimal"   full -A -r 0 -t 100 -u 010.0.0.1
+golden "-6 inet_aton form"      full -6 -t 100 127.1
+golden "-g inet_aton CIDR"      full -A -g 0x7f.0.0.0/30 -t 200
+golden "-g inet_aton range"     full -g 127.1 0177.0.0.3 -t 200
+golden "-g bad octal"           full -g 08.0.0.0/30
+golden "-S inet_aton refused"   full -S 127.1 -c 1 127.0.0.1
 # Usage dumps list each port's own option set, so compare exit codes only.
 golden "invalid option value"   rc   -c x
 golden "-g mask not a number"   rc   -g 127.0.0.0/x
 golden "generate without args"  rc   -g
 golden "ttl zero"               rc   -H 0 127.0.0.1
+
+# /etc/hosts as glibc reads it: an IPv4-only lookup maps ::1 (and
+# v4-mapped) lines to IPv4, all matching lines count, names match
+# case-insensitively and need not be valid DNS host names.
+if [ "$have_hosts" = 1 ]; then
+    golden "hosts -4 maps ::1"      full -4 -A -t 200 zf-v6only
+    golden "hosts -4 -m both lines" full -4 -m -A -t 200 zf-both
+    golden "hosts -m both families" full -m -A -t 200 zf-both
+    golden "hosts -6 -m"            full -6 -m -A -t 200 zf-both
+    golden "hosts -4 v4-mapped"     full -4 -A -t 200 zf-mapped
+    golden "hosts alias spelling"   full -A -t 200 zf_under zf-alias ZF-BOTH
+else
+    echo "SKIP: /etc/hosts scenarios (cannot bind-mount a private /etc/hosts)"
+fi
 
 # ICMP errors from the router, printed to stderr by print_warning (so -q
 # silences them). Router routes: host unreachable, administratively

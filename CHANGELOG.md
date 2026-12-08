@@ -118,6 +118,26 @@ before 5.1, unless noted):
 - A numeric target of the family `-4`/`-6` excludes prints `Address family
   for hostname not supported`, not `Name or service not known`.
 
+Two former divergences closed, both glibc behaviour that fping shows
+(found while comparing single-stack hosts):
+
+- Numeric targets and `-g` addresses take every form glibc's getaddrinfo
+  does (`inet_aton`): `127.1`, `0x7f.0.0.1`, octal `0177.0.0.1` (so
+  `010.0.0.1` is 8.0.0.1, as in fping), one 32-bit number `2130706433`.
+  zfping refused them as unknown names. `-S` stays a strict dotted quad
+  (`inet_pton`), as in fping. Checked against glibc on 168 000 generated
+  strings. Library: `Addr.parseNumericHost`, `netutil.inetAtonExact`,
+  `netutil.inetPton4`.
+- `/etc/hosts` is read the way glibc's files source reads it: an
+  IPv4-only lookup (`-4`, or a host without IPv6 sockets) maps a `::1`
+  line to 127.0.0.1 and a `::ffff:a.b.c.d` line to a.b.c.d, so
+  `-4 ip6-localhost` is alive and `-4 -m localhost` pings 127.0.0.1 twice,
+  as in fping (zfping said `Name or service not known` / pinged once).
+  Every matching line counts, names match case-insensitively and need not
+  be valid DNS names (`zf_under`), and lines whose address glibc cannot
+  parse (`127.1`, a scoped IPv6) are ignored. The golden suite runs with a
+  private `/etc/hosts` (mount namespace) to cover this.
+
 Also fixed: a long option that takes no value, given one (`--quiet=1`),
 is rejected like fping does (`option takes no arguments -- 'quiet'`, exit
 1); zfping used to ignore the value.

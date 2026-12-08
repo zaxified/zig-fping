@@ -18,6 +18,7 @@ const context = @import("cli/context.zig");
 const output = @import("cli/output.zig");
 const stats = @import("cli/stats.zig");
 const signals = @import("cli/signals.zig");
+const hosts = @import("cli/hosts.zig");
 
 const Ctx = context.Ctx;
 const TargetState = context.TargetState;
@@ -227,13 +228,14 @@ pub fn main(init: std.process.Init) !void {
     // ---- Resolve targets -------------------------------------------------
     var states: std.ArrayList(TargetState) = .empty;
     var num_noaddress: u32 = 0;
+    var hosts_file: HostsFile = .{ .gpa = arena };
     for (raw_targets.items) |name| {
         const family_filter: ?Io.net.IpAddress.Family = if (plan.family) |f| switch (f) {
             .v4 => .ip4,
             .v6 => .ip6,
         } else null;
         var addrs_buf: [32]fping.Addr = undefined;
-        const addrs = resolveTarget(init.io, name, family_filter, opts.all_addrs, &addrs_buf) catch |e| {
+        const addrs = resolveTarget(init.io, &hosts_file, name, family_filter, opts.all_addrs, &addrs_buf) catch |e| {
             // fping warns via print_warning (stderr, suppressed by -q) with
             // the gai_strerror text; map std lookup errors onto those.
             if (!opts.quiet) {
@@ -251,7 +253,7 @@ pub fn main(init: std.process.Init) !void {
             num_noaddress += 1;
             continue;
         };
-        const numeric = if (fping.Addr.parse(name)) |_| true else |_| false;
+        const numeric = if (fping.Addr.parseNumericHost(name)) |_| true else |_| false;
         for (addrs) |addr| {
             _ = try pinger.addTargetAddr(addr);
             // Display name mirrors fping's add_name(): printname is the
@@ -653,15 +655,34 @@ fn gaiReason(e: anyerror) []const u8 {
     };
 }
 
+/// /etc/hosts, read on the first name that is not a numeric address (a
+/// -g list never needs it) and kept for the rest of the targets.
+const HostsFile = struct {
+    gpa: std.mem.Allocator,
+    content: ?[]const u8 = null,
+    loaded: bool = false,
+
+    /// null when the file cannot be read: glibc's files source then has
+    /// nothing, and std's lookup (which reports such errors) takes over.
+    fn get(self: *HostsFile, io: Io) ?[]const u8 {
+        if (!self.loaded) {
+            self.loaded = true;
+            self.content = Io.Dir.cwd().readFileAlloc(io, "/etc/hosts", self.gpa, .limited(64 << 20)) catch null;
+        }
+        return self.content;
+    }
+};
+
 fn resolveTarget(
     io: Io,
+    hosts_file: *HostsFile,
     name: []const u8,
     family: ?Io.net.IpAddress.Family,
     all: bool,
     out_buf: []fping.Addr,
 ) ![]fping.Addr {
     // Numeric fast path (no DNS).
-    if (fping.Addr.parse(name)) |addr| {
+    if (fping.Addr.parseNumericHost(name)) |addr| {
         if (family) |f| {
             const matches = switch (addr) {
                 .v4 => f == .ip4,
@@ -672,6 +693,17 @@ fn resolveTarget(
         out_buf[0] = addr;
         return out_buf[0..1];
     } else |_| {}
+
+    // glibc's files source first, with its own rules (cli/hosts.zig); a
+    // name it has no address for goes to std's lookup, whose own
+    // /etc/hosts pass then finds nothing either and DNS answers.
+    if (hosts_file.get(io)) |content| {
+        const n = hosts.lookup(content, name, family, out_buf);
+        if (n > 0) {
+            fping.netutil.sortByDestinationPolicy(out_buf[0..n]) catch {};
+            return if (all) out_buf[0..n] else out_buf[0..1];
+        }
+    }
 
     const HostName = Io.net.HostName;
     const host = HostName.init(name) catch return error.UnknownHostName;
@@ -744,6 +776,7 @@ test "post-parse option checks mirror fping v5.5 messages" {
 test {
     _ = @import("cli/options.zig");
     _ = @import("cli/generate.zig");
+    _ = @import("cli/hosts.zig");
     _ = @import("cli/context.zig");
     _ = @import("cli/output.zig");
     _ = @import("cli/stats.zig");

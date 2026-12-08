@@ -42,6 +42,120 @@ pub fn readFile(path: [:0]const u8, buf: []u8) ?[]u8 {
     return buf[0..total];
 }
 
+/// glibc's `__inet_aton_exact`, the IPv4 half of getaddrinfo's numeric
+/// parse (and so of every address fping reads: targets, -g). One to four
+/// dot-separated parts, each a C integer constant (`0x`/`0X` hex, a leading
+/// `0` octal, otherwise decimal); the last part fills the remaining bytes
+/// ("127.1" is 127.0.0.1, "2130706433" too), the others are one byte each.
+/// Nothing may follow, not even whitespace. Returns the address in network
+/// byte order.
+pub fn inetAtonExact(text: []const u8) ?[4]u8 {
+    // The largest value the last part may take, by the number of parts before it.
+    const max_last = [4]u32{ 0xffff_ffff, 0xff_ffff, 0xffff, 0xff };
+    var head: [3]u8 = undefined;
+    var n_head: usize = 0;
+    var i: usize = 0;
+    const last: u32 = while (true) {
+        // inet_aton insists on a digit before handing the part to strtoul.
+        if (i >= text.len or !std.ascii.isDigit(text[i])) return null;
+        var base: u8 = 10;
+        if (text[i] == '0') {
+            // strtoul(base 0): "0x" counts as hex only when a hex digit
+            // follows; otherwise the "0" is an (octal) number of its own.
+            base = 8;
+            i += 1;
+            if (i + 1 < text.len and (text[i] | 0x20) == 'x' and std.ascii.isHex(text[i + 1])) {
+                base = 16;
+                i += 1;
+            }
+        }
+        var val: u64 = 0;
+        while (i < text.len) : (i += 1) {
+            const d = std.fmt.charToDigit(text[i], base) catch break;
+            val = val * base + d;
+            // inet_aton refuses anything above 0xffffffff (strtoul's ERANGE
+            // on 32-bit hosts included); stop before u64 could overflow.
+            if (val > 0xffff_ffff) return null;
+        }
+        if (i < text.len and text[i] == '.') {
+            if (n_head == head.len or val > 0xff) return null;
+            head[n_head] = @intCast(val);
+            n_head += 1;
+            i += 1;
+        } else break @intCast(val);
+    };
+    if (i != text.len) return null;
+    if (last > max_last[n_head]) return null;
+    var out: [4]u8 = undefined;
+    std.mem.writeInt(u32, &out, last, .big);
+    @memcpy(out[0..n_head], head[0..n_head]);
+    return out;
+}
+
+test "inetAtonExact matches glibc's numeric IPv4 forms" {
+    const ok = [_]struct { []const u8, [4]u8 }{
+        .{ "127.0.0.1", .{ 127, 0, 0, 1 } },
+        .{ "127.1", .{ 127, 0, 0, 1 } },
+        .{ "127.0.1", .{ 127, 0, 0, 1 } },
+        .{ "2130706433", .{ 127, 0, 0, 1 } },
+        .{ "0x7f.1", .{ 127, 0, 0, 1 } },
+        .{ "0X7F.0.0.0X1", .{ 127, 0, 0, 1 } },
+        .{ "0177.0.0.01", .{ 127, 0, 0, 1 } },
+        .{ "010.0.0.1", .{ 8, 0, 0, 1 } },
+        .{ "0", .{ 0, 0, 0, 0 } },
+        .{ "00", .{ 0, 0, 0, 0 } },
+        .{ "0xffffffff", .{ 255, 255, 255, 255 } },
+        .{ "4294967295", .{ 255, 255, 255, 255 } },
+        .{ "1.16777215", .{ 1, 255, 255, 255 } },
+        .{ "1.2.65535", .{ 1, 2, 255, 255 } },
+        .{ "0x00000000000000000001", .{ 0, 0, 0, 1 } },
+    };
+    for (ok) |c| try std.testing.expectEqual(@as(?[4]u8, c[1]), inetAtonExact(c[0]));
+
+    const bad = [_][]const u8{
+        "",           "08.0.0.1",   "09",          "0x",         "0x.1",
+        "1.0x",       "4294967296", "0x100000000", "1.16777216", "1.2.65536",
+        "1.2.3.256",  "256.1",      "1.2.3.4.5",   "1..2",       "1.",
+        ".1",         " 1.2.3.4",   "1.2.3.4 ",    "+1.2.3.4",   "-1",
+        "1.2.3.4%lo", "a.b.c.d",    "0xg",         "1e3",        "99999999999999999999999",
+    };
+    for (bad) |s| {
+        if (inetAtonExact(s)) |got| {
+            std.debug.print("accepted {s} as {any}\n", .{ s, got });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// glibc's inet_pton(AF_INET): exactly four decimal parts of at most 255,
+/// no leading zeros. What /etc/hosts lines (and fping's -S) are parsed
+/// with. Returns the address in network byte order.
+pub fn inetPton4(text: []const u8) ?[4]u8 {
+    var out: [4]u8 = undefined;
+    var parts = std.mem.splitScalar(u8, text, '.');
+    var n: usize = 0;
+    while (parts.next()) |part| : (n += 1) {
+        if (n == 4 or part.len == 0 or part.len > 3) return null;
+        if (part.len > 1 and part[0] == '0') return null;
+        var val: u16 = 0;
+        for (part) |c| {
+            if (!std.ascii.isDigit(c)) return null;
+            val = val * 10 + (c - '0');
+        }
+        if (val > 255) return null;
+        out[n] = @intCast(val);
+    }
+    return if (n == 4) out else null;
+}
+
+test "inetPton4 is the strict dotted quad" {
+    try std.testing.expectEqual(@as(?[4]u8, .{ 127, 0, 0, 1 }), inetPton4("127.0.0.1"));
+    try std.testing.expectEqual(@as(?[4]u8, .{ 0, 0, 0, 0 }), inetPton4("0.0.0.0"));
+    try std.testing.expectEqual(@as(?[4]u8, .{ 255, 255, 255, 255 }), inetPton4("255.255.255.255"));
+    for ([_][]const u8{ "127.1", "010.0.0.1", "00.0.0.0", "1.2.3.256", "1.2.3.4.5", "1.2.3.", "0x7f.0.0.1", "", "1.2.3.4 " }) |s|
+        try std.testing.expectEqual(@as(?[4]u8, null), inetPton4(s));
+}
+
 /// RFC 6724 section 2.1 destination precedence (default policy table).
 /// IPv4 addresses count as IPv4-mapped (::ffff:0:0/96).
 fn policyPrecedence(addr: Addr) u8 {
