@@ -138,6 +138,53 @@ Two former divergences closed, both glibc behaviour that fping shows
   parse (`127.1`, a scoped IPv6) are ignored. The golden suite runs with a
   private `/etc/hosts` (mount namespace) to cover this.
 
+Name resolution now gives fping's answers, because it follows glibc's
+getaddrinfo rather than Zig std's resolver (`std.Io.net.HostName.lookup`,
+which gave the same error for most failures and rejected some valid names):
+
+- Its own forward resolver (`fping.rdns.lookupHost`) runs after
+  `/etc/hosts`. Like glibc's resolver it reads from resolv.conf the
+  `nameserver` lines (127.0.0.1 when there are none), `search`/`domain`
+  (the last one wins; default: the host name's domain), and the options
+  `ndots`, `timeout`, `attempts`, `edns0`, `trust-ad` and `no-aaaa`. It
+  walks the search list as `res_search` does: the name as given first
+  when it has `ndots` dots, a SERVFAIL, NXDOMAIN or empty answer moving
+  on, a timeout or REFUSED stopping the walk. A and AAAA are asked in
+  parallel, CNAME chains are followed, and a server answering SERVFAIL,
+  NOTIMP, REFUSED or a truncated reply hands over to the next one.
+- A name without an address gets the message glibc gives for its family
+  and cause. `No address associated with hostname` (EAI_NODATA), `Name or
+  service not known` (EAI_NONAME) and `Temporary failure in name
+  resolution` (EAI_AGAIN) depend on the answer and on `-4`/`-6`: under
+  `-4` glibc goes through gethostbyname2_r, so a CNAME without an A
+  record, a SERVFAIL or a timeout is "No address associated with
+  hostname", while the same answer under `-6` or with no family flag is
+  "Name or service not known". Measured: 24 names times three family
+  settings against fping 5.6 (glibc 2.43) behind a scripted nameserver,
+  no difference.
+- Names are checked as glibc checks them (`res_hnok`): underscores are
+  allowed (`_dmarc.example.org` resolves when it has an address).
+- The golden suite runs a scripted nameserver (`test/dnsstub.py`) behind
+  a private resolv.conf and nsswitch.conf, with 59 scenarios over these
+  rules: the binary before this change fails 39 of them.
+- Library (breaking): `rdns.lookupHost(name, family, out, opts)`,
+  `rdns.Family`, `rdns.LookupError`; resolv.conf parsing gains the fields
+  above.
+
+Send errors and output, found while comparing the resolver results:
+
+- A send the kernel refuses (`Network is unreachable` for an address
+  without a route) prints fping's `<target>: error while sending ping:
+  <strerror>` warning in the default mode, which zfping did not; `-q`
+  keeps it silent as in fping. EHOSTDOWN counts as sent, as in fping.
+  Library (breaking): `Outcome.send_error` is a `Pinger.SendFailure`
+  (`err` and the raw `errno`); `socket.sendToErrno` and
+  `socket.sendErrorOf` are new.
+- With stdout and stderr redirected to the same file (`> log 2>&1`), the
+  two streams overwrote each other: the CLI wrote at its own file offsets
+  (a positional writer) instead of appending. It now writes as a stream,
+  so the lines land in order, as with fping.
+
 Also fixed: a long option that takes no value, given one (`--quiet=1`),
 is rejected like fping does (`option takes no arguments -- 'quiet'`, exit
 1); zfping used to ignore the value.
@@ -151,6 +198,34 @@ now `?i64` (`null` until the first packet).
 
 Nothing: `--print-reply-dst` (deferred since 0.1.3) shipped in fping
 5.6-rc1 and is implemented above.
+
+### Known divergences from fping (as of 0.3.0)
+
+This list replaces the one in 0.1.0. Each item is marked with a comment
+at the relevant place in the code.
+
+- **Linux only, by design**: the engine uses raw `std.os.linux` syscalls
+  to stay libc-free.
+- Timestamps use /etc/localtime (including its POSIX TZ footer); the TZ
+  environment variable is not consulted (`src/tzlocal.zig`).
+- DNS queries without resolv.conf `options timeout:` wait 2 s instead of
+  glibc's 5 s (`src/rdns.zig`, `default_timeout_ms`): with three
+  nameservers and two attempts glibc can block 30 s on one unresponsive
+  name, which a 10k-host monitoring run cannot afford.
+- The resolver reads `/etc/hosts` and DNS in that order: nsswitch.conf is
+  not consulted, so NSS modules such as mdns, myhostname or resolve are
+  not used. With systemd-resolved, resolv.conf points at its stub, which
+  answers the same names.
+- A truncated reply moves to the next nameserver instead of being retried
+  over TCP. The environment variables `LOCALDOMAIN`, `RES_OPTIONS` and
+  `HOSTALIASES` are ignored, as are the resolv.conf options other than
+  those listed above (`rotate`, `use-vc`, `single-request`…).
+- With no family flag, when the A and AAAA questions fail differently,
+  zfping reports the first failure that is not an empty answer; glibc
+  combines the two inside its NSS plumbing. The measured cases match.
+- With more than 65535 probes within one `--seqmap-timeout` window, fping
+  exits with `not enough sequence numbers available`, while zfping reuses
+  the oldest resolved sequence numbers.
 
 ### Upstream commits reviewed
 

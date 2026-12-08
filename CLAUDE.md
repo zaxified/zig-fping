@@ -221,8 +221,10 @@ unshare -Urn sh -c 'ip link set lo up; ./zig-out/bin/zfping 127.0.0.1 ::1'
   `Io.File.Writer.init(.stdout(), init.io, &buf)`; files via
   `Io.Dir.cwd().openFile(io, path, .{})`.
 - `std.Io.net.IpAddress` (union ip4/ip6) replaces `std.net.Address` for
-  parsing; sockaddr structs live in `std.os.linux`. Forward DNS:
-  `std.Io.net.HostName.lookup` (A/AAAA/CNAME + /etc/hosts; **no PTR**).
+  parsing; sockaddr structs live in `std.os.linux`. Forward DNS is
+  zfping's own (`src/cli/hosts.zig` + `rdns.lookupHost`, glibc getaddrinfo
+  semantics), not `std.Io.net.HostName.lookup`: std's errors and /etc/hosts
+  handling differ from glibc, which is what fping shows.
 - PriorityQueue: unmanaged — `.empty` / `initContext`, `push(alloc, e)`,
   `pop()`, `deinit(alloc)`.
 - 0.17: array `**` is gone (`@splat`); `@bitCast` into/out of an extern

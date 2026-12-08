@@ -37,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var buf: [4096]u8 = undefined;
-    var fw: Io.File.Writer = .init(.stdout(), init.io, &buf);
+    var fw: Io.File.Writer = .initStreaming(.stdout(), init.io, &buf);
     const out = &fw.interface;
 
     var on = true;

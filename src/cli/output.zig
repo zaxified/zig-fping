@@ -81,9 +81,17 @@ fn outcomeImpl(ctx: *Ctx, id: fping.TargetId, probe: u16, outcome: fping.Outcome
             ctx.g_timeouts += 1;
             if (ctx.per_recv) try printTimeout(ctx, st, probe);
         },
-        .send_error => {
+        .send_error => |f| {
             st.resolved += 1;
             st.sent_i += 1;
+            // fping's send_ping(): a print_warning in its default (verbose)
+            // mode only, a debug line otherwise.
+            if (ctx.verbose and !opts.quiet) {
+                try ctx.err.print("{s}: error while sending ping: ", .{st.name});
+                try writeStrerror(ctx.err, f.errno);
+                try ctx.err.writeAll("\n");
+                try ctx.err.flush();
+            }
         },
         // fping's print_warning(): stderr, suppressed by -q (and -Q). The
         // probe itself still resolves via its timeout.
@@ -92,6 +100,45 @@ fn outcomeImpl(ctx: *Ctx, id: fping.TargetId, probe: u16, outcome: fping.Outcome
             try ctx.err.flush();
         },
     }
+}
+
+/// glibc's strerror text for the errnos a send can fail with.
+pub fn writeStrerror(w: *std.Io.Writer, e: std.os.linux.E) std.Io.Writer.Error!void {
+    const text: []const u8 = switch (e) {
+        .PERM => "Operation not permitted",
+        .NOENT => "No such file or directory",
+        .INTR => "Interrupted system call",
+        .BADF => "Bad file descriptor",
+        .AGAIN => "Resource temporarily unavailable",
+        .NOMEM => "Cannot allocate memory",
+        .ACCES => "Permission denied",
+        .FAULT => "Bad address",
+        .NODEV => "No such device",
+        .INVAL => "Invalid argument",
+        .PIPE => "Broken pipe",
+        .NOTSOCK => "Socket operation on non-socket",
+        .DESTADDRREQ => "Destination address required",
+        .MSGSIZE => "Message too long",
+        .PROTOTYPE => "Protocol wrong type for socket",
+        .OPNOTSUPP => "Operation not supported",
+        .AFNOSUPPORT => "Address family not supported by protocol",
+        .ADDRINUSE => "Address already in use",
+        .ADDRNOTAVAIL => "Cannot assign requested address",
+        .NETDOWN => "Network is down",
+        .NETUNREACH => "Network is unreachable",
+        .NETRESET => "Network dropped connection on reset",
+        .CONNABORTED => "Software caused connection abort",
+        .CONNRESET => "Connection reset by peer",
+        .NOBUFS => "No buffer space available",
+        .ISCONN => "Transport endpoint is already connected",
+        .NOTCONN => "Transport endpoint is not connected",
+        .TIMEDOUT => "Connection timed out",
+        .CONNREFUSED => "Connection refused",
+        .HOSTDOWN => "Host is down",
+        .HOSTUNREACH => "No route to host",
+        else => return w.print("Unknown error {d}", .{@backingInt(e)}),
+    };
+    try w.writeAll(text);
 }
 
 /// The tail of fping's main_loop iteration, called by the CLI's run loop

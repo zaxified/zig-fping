@@ -372,12 +372,24 @@ fn boundIdent(self: *Socket) OpenError!u16 {
 }
 
 pub fn sendTo(self: *const Socket, addr: *const linux.sockaddr, addr_len: linux.socklen_t, packet: []const u8) SendError!void {
+    const e = self.sendToErrno(addr, addr_len, packet);
+    if (e != .SUCCESS) return sendErrorOf(e);
+}
+
+/// `sendTo` returning the raw errno (`.SUCCESS` when the kernel took the
+/// packet), for callers that report it like fping does (strerror).
+pub fn sendToErrno(self: *const Socket, addr: *const linux.sockaddr, addr_len: linux.socklen_t, packet: []const u8) linux.E {
     const rc = if (self.oiface_index != 0)
         self.sendmsgPktinfo(addr, addr_len, packet)
     else
         linux.sendto(self.fd, packet.ptr, packet.len, linux.MSG.NOSIGNAL, addr, addr_len);
-    switch (linux.errno(rc)) {
-        .SUCCESS => {},
+    return linux.errno(rc);
+}
+
+/// The SendError class of a failed send's errno.
+pub fn sendErrorOf(e: linux.E) SendError {
+    switch (e) {
+        .SUCCESS => unreachable,
         .AGAIN, .NOBUFS => return error.WouldBlock,
         .NETUNREACH, .NETDOWN => return error.NetworkUnreachable,
         .HOSTUNREACH, .HOSTDOWN => return error.HostUnreachable,

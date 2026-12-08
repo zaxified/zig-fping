@@ -266,6 +266,81 @@ else
     echo "SKIP: /etc/hosts scenarios (cannot bind-mount a private /etc/hosts)"
 fi
 
+# Names through DNS, as glibc resolves them: a scripted nameserver
+# (test/dnsstub.py) on 127.0.0.1 behind a private resolv.conf and
+# nsswitch.conf ("files dns"). The messages for a name without an address
+# depend on the answer, the search list and the family: -4 goes through
+# gethostbyname2_r, -6 and AF_UNSPEC through gethostbyname3_r/4_r.
+have_dns=0
+if [ "$have_hosts" = 1 ] && command -v python3 >/dev/null; then
+    cat >"$TMP/zone" <<'ZONE'
+dual.zf.test A 127.0.0.5
+dual.zf.test AAAA ::1
+v4.zf.test A 127.0.0.6
+v4.zf.test AAAA nodata
+_srv.zf.test A 127.0.0.7
+alias.zf.test ANY cname:127.0.0.8
+short.lan A 127.0.0.9
+short.lan AAAA nodata
+nd.zf.test ANY nodata
+cc.zf.test ANY cname
+sf.zf.test ANY servfail
+rf.zf.test ANY refused
+si.zf.test ANY silent
+nd6.zf.test A nodata
+nd6.zf.test AAAA cname
+cn4.zf.test A cname
+cn4.zf.test AAAA nodata
+sfx.zf.test ANY servfail
+sfx.zf.test.lan ANY nodata
+ndx.zf.test ANY nodata
+ndx.zf.test.lan ANY servfail
+sh1.lan ANY servfail
+sh2.lan ANY silent
+sh2 ANY nodata
+sh3.lan ANY nodata
+sh4.lan ANY cname
+sh5.lan ANY refused
+sh5 ANY nodata
+sh6 ANY servfail
+ZONE
+    printf 'nameserver 127.0.0.1\nsearch lan\noptions timeout:1 attempts:1\n' >"$TMP/resolv.conf"
+    printf 'passwd: files\ngroup: files\nhosts: files dns\n' >"$TMP/nsswitch.conf"
+    python3 -I "$(dirname "$0")/dnsstub.py" 127.0.0.1 "$TMP/zone" >"$TMP/dnsstub.log" 2>&1 &
+    DNS_PID=$!
+    trap 'rm -rf "$TMP"; [ -z "$ROUTER_PID" ] || kill "$ROUTER_PID" 2>/dev/null; kill "$DNS_PID" 2>/dev/null' EXIT
+    for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q ready "$TMP/dnsstub.log" 2>/dev/null && break; sleep 0.2; done
+    if grep -q ready "$TMP/dnsstub.log" &&
+        mount --bind "$TMP/resolv.conf" /etc/resolv.conf 2>/dev/null &&
+        mount --bind "$TMP/nsswitch.conf" /etc/nsswitch.conf 2>/dev/null; then
+        have_dns=1
+    fi
+fi
+if [ "$have_dns" = 1 ]; then
+    golden "dns A+AAAA -m"          full -m -A -t 200 dual.zf.test
+    golden "dns -6 A only"          full -6 -t 100 v4.zf.test
+    golden "dns underscore name"    full -A -t 200 _srv.zf.test
+    golden "dns CNAME followed"     full -A -t 200 alias.zf.test
+    golden "dns search domain"      full -A -t 200 short
+    for n in nd cc sf rf si nd6 cn4 sfx ndx nx; do
+        for fam in "" -4 -6; do
+            golden "dns $fam $n.zf.test" full -t 100 $fam "$n.zf.test"
+        done
+    done
+    for n in sh1 sh2 sh3 sh4 sh5 sh6; do
+        for fam in "" -4 -6; do
+            golden "dns $fam $n (search)" full -t 100 $fam "$n"
+        done
+    done
+else
+    echo "SKIP: DNS scenarios (need python3 and a private resolv.conf)"
+fi
+
+# A send the kernel refuses: fping's warning in the default mode only.
+golden "send error"             full -r 1 -t 100 2001:db8::1 192.0.2.250
+golden "send error -s"          full -s -r 1 -t 100 2001:db8::1
+golden "send error -c"          full -c 2 -p 50 -t 100 2001:db8::1
+
 # ICMP errors from the router, printed to stderr by print_warning (so -q
 # silences them). Router routes: host unreachable, administratively
 # prohibited, ICMPv6 no route; -H 1 towards the forwarding routes makes the

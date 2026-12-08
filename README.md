@@ -19,7 +19,7 @@ produces false DOWN states.
 
 Pure Zig, standard library only: no external dependencies, no C/ASM hooks,
 no libc — the binary is fully static. Linux only, by design (direct
-`std.os.linux` syscalls; even reverse DNS and timezone handling are
+`std.os.linux` syscalls; even name resolution and timezone handling are
 reimplemented in Zig instead of calling libc).
 
 ## Why Zig (vs. the C original)
@@ -83,7 +83,7 @@ The released `zfping` is ~530 KB versus fping's ~52 KB — but fping is
 dynamically linked against glibc (~2.2 MB shared), while zfping is fully
 static with zero runtime dependencies. By symbol breakdown, the port's own
 code is ~60 KB (on par with fping); the rest is the statically linked
-"libc equivalent" from Zig's std: the I/O runtime with the DNS resolver,
+"libc equivalent" from Zig's std: the I/O runtime,
 panic/stack-trace machinery (which C has no equivalent of), formatting and
 allocator code.
 
@@ -236,10 +236,11 @@ zig build -Doptimize=ReleaseSafe   # same build mode as the released binaries
 ```
 
 Known divergences from fping are listed in [CHANGELOG.md](CHANGELOG.md)
-and commented at the relevant places in the code.
+(§ "Known divergences from fping", newest release) and commented at the
+relevant places in the code.
 
 The package also exports small standalone modules: `fping.rdns` (pure-Zig
-reverse DNS/PTR client), `fping.LocalTz` (/etc/localtime offsets) and
+DNS client: PTR lookups and forward lookups with glibc's semantics), `fping.LocalTz` (/etc/localtime offsets) and
 `fping.netutil` (interface name→index).
 
 ## Permissions
@@ -307,6 +308,7 @@ and published artifacts are identical.
 | target generation `-g` (`add_cidr`/`add_range`) | `src/cli/generate.zig` |
 | per-probe & interval output (`output.c`) | `src/cli/output.zig` |
 | final statistics (`stats.c`) | `src/cli/stats.zig` |
+| libc `getaddrinfo` (forward DNS, `/etc/hosts`, `inet_aton`) | `src/rdns.zig` `lookupHost`, `src/cli/hosts.zig`, `src/netutil.zig` (glibc's semantics) |
 | libc `getnameinfo` (reverse DNS) | `src/rdns.zig` (pure-Zig PTR client) |
 | libc `localtime` | `src/tzlocal.zig` (/etc/localtime via std.tz) |
 

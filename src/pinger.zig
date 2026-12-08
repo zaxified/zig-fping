@@ -144,11 +144,18 @@ pub const Outcome = union(enum) {
     /// A further reply for an already-answered probe.
     duplicate: ReplyInfo,
     timeout,
-    send_error: Socket.SendError,
+    send_error: SendFailure,
     /// An ICMP error (unreachable, time exceeded, ...) quoting one of our
     /// probes. Informational: the probe itself still resolves via its
     /// timeout, like in fping. The CLI renders it as fping's warning line.
     icmp_error: IcmpError,
+};
+
+/// A probe the kernel refused to send.
+pub const SendFailure = struct {
+    err: Socket.SendError,
+    /// The errno itself (fping prints its strerror text).
+    errno: linux.E,
 };
 
 /// Details of an ICMP error received for one of our probes.
@@ -715,10 +722,10 @@ pub const Pinger = struct {
                 // Single send, or the remainder of a short sendmmsg batch
                 // (retried individually for an accurate per-packet errno).
                 const t = &self.targets.items[ev.target];
-                if (sock.sendTo(t.addr.sockaddrPtr(), t.addr.sockaddrLen(), self.sendSlot(i))) {
-                    try self.commitProbe(ev, seq, now);
-                } else |err| {
-                    self.failProbe(ev, seq, err);
+                switch (sock.sendToErrno(t.addr.sockaddrPtr(), t.addr.sockaddrLen(), self.sendSlot(i))) {
+                    // fping counts EHOSTDOWN as sent: the probe times out.
+                    .SUCCESS, .HOSTDOWN => try self.commitProbe(ev, seq, now),
+                    else => |e| self.failProbe(ev, seq, e),
                 }
             }
             now = monoNow();
@@ -819,11 +826,11 @@ pub const Pinger = struct {
     }
 
     /// Bookkeeping for a probe the kernel rejected.
-    fn failProbe(self: *Pinger, ev: Event, seq: u16, err: Socket.SendError) void {
+    fn failProbe(self: *Pinger, ev: Event, seq: u16, errno: linux.E) void {
         const t = &self.targets.items[ev.target];
         self.seqmap.release(seq);
         t.stats.send_errors += 1;
-        self.emit(ev.target, ev.probe, .{ .send_error = err });
+        self.emit(ev.target, ev.probe, .{ .send_error = .{ .err = Socket.sendErrorOf(errno), .errno = errno } });
         self.checkDone(t);
     }
 
@@ -1331,6 +1338,7 @@ const Rec = struct {
     n: usize = 0,
     last_reply: ?ReplyInfo = null,
     last_icmp: ?IcmpError = null,
+    last_send_error: ?SendFailure = null,
 
     fn cb(ctx: ?*anyopaque, id: TargetId, probe: u16, outcome: Outcome) void {
         const r: *Rec = @ptrCast(@alignCast(ctx.?));
@@ -1345,6 +1353,7 @@ const Rec = struct {
         switch (outcome) {
             .reply => |ri| r.last_reply = ri,
             .icmp_error => |e| r.last_icmp = e,
+            .send_error => |f| r.last_send_error = f,
             else => {},
         }
     }
@@ -2238,6 +2247,7 @@ test "engine: a rejected send frees the slot, is counted and finishes the target
     try std.testing.expectEqual(@as(u32, 1), p.stats(id).sent);
     try std.testing.expectEqual(@as(u32, 1), p.stats(id).send_errors);
     try std.testing.expectEqual(@as(usize, 1), rec.count(.send_error));
+    try std.testing.expectEqual(linux.E.BADF, rec.last_send_error.?.errno);
     try std.testing.expectEqual(@as(?SeqMap.Entry, null), p.seqmap.fetch(0));
     try std.testing.expectEqual(@as(u32, 0), p.inflight);
     try std.testing.expect(p.targets.items[id].done);

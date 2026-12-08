@@ -100,12 +100,15 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     if (args.len > 0) prog = args[0];
 
+    // Streaming, not positional: stdout and stderr redirected into one
+    // file (`> log 2>&1`, or after earlier output of a shell group) must
+    // append at the shared offset, not each overwrite from its own.
     var stdout_buffer: [8192]u8 = undefined;
-    var stdout_writer: Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
+    var stdout_writer: Io.File.Writer = .initStreaming(.stdout(), init.io, &stdout_buffer);
     const out = &stdout_writer.interface;
 
     var stderr_buffer: [8192]u8 = undefined;
-    var stderr_writer: Io.File.Writer = .init(.stderr(), init.io, &stderr_buffer);
+    var stderr_writer: Io.File.Writer = .initStreaming(.stderr(), init.io, &stderr_buffer);
     const err = &stderr_writer.interface;
 
     var diag: options_mod.Diagnostic = .{};
@@ -606,48 +609,12 @@ fn readTargetFile(
     }
 }
 
-/// Drains `queue` until the producer closes it. Addresses beyond
-/// `out_buf.len` are discarded, but still consumed so the producer never
-/// blocks on a full queue. Returns the number of addresses stored.
-fn collectAddresses(io: Io, queue: *Io.Queue(Io.net.HostName.LookupResult), out_buf: []fping.Addr) usize {
-    var n: usize = 0;
-    while (queue.getOne(io)) |result| {
-        switch (result) {
-            .address => |ip| if (n < out_buf.len) {
-                out_buf[n] = fping.Addr.fromIpAddress(ip);
-                n += 1;
-            },
-            .canonical_name => {},
-        }
-    } else |_| {}
-    return n;
-}
-
-fn produceTestResults(io: Io, queue: *Io.Queue(Io.net.HostName.LookupResult), count: u8) Io.Cancelable!void {
-    defer queue.close(io);
-    var i: u8 = 0;
-    while (i < count) : (i += 1) {
-        queue.putOne(io, .{ .address = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, i }, .port = 0 } } }) catch return;
-    }
-}
-
-test "collectAddresses drains more results than the queue holds" {
-    const io = std.testing.io;
-    var buf: [4]Io.net.HostName.LookupResult = undefined;
-    var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
-    var fut = try io.concurrent(produceTestResults, .{ io, &queue, @as(u8, 100) });
-    var out: [64]fping.Addr = undefined;
-    const n = collectAddresses(io, &queue, &out);
-    try fut.await(io);
-    // 100 produced, out_buf holds 64: the excess is dropped, not blocked on.
-    try std.testing.expectEqual(@as(usize, 64), n);
-    try std.testing.expectEqual(@as(u8, 63), std.mem.asBytes(&out[63].v4.addr)[3]);
-}
-
-/// gai_strerror text for a failed lookup (std lookup errors mapped onto it).
+/// gai_strerror text for a failed lookup.
 fn gaiReason(e: anyerror) []const u8 {
     return switch (e) {
-        error.UnknownHostName, error.NoAddressReturned => "Name or service not known",
+        error.UnknownHostName => "Name or service not known",
+        // EAI_NODATA: the name exists, without an address of the family.
+        error.NoAddressForName => "No address associated with hostname",
         // getaddrinfo's EAI_ADDRFAMILY: a numeric address of the other
         // family than -4/-6 (or a single-stack host) asks for.
         error.AddressFamilyMismatch => "Address family for hostname not supported",
@@ -663,7 +630,7 @@ const HostsFile = struct {
     loaded: bool = false,
 
     /// null when the file cannot be read: glibc's files source then has
-    /// nothing, and std's lookup (which reports such errors) takes over.
+    /// nothing, and DNS answers.
     fn get(self: *HostsFile, io: Io) ?[]const u8 {
         if (!self.loaded) {
             self.loaded = true;
@@ -694,43 +661,26 @@ fn resolveTarget(
         return out_buf[0..1];
     } else |_| {}
 
-    // glibc's files source first, with its own rules (cli/hosts.zig); a
-    // name it has no address for goes to std's lookup, whose own
-    // /etc/hosts pass then finds nothing either and DNS answers.
-    if (hosts_file.get(io)) |content| {
-        const n = hosts.lookup(content, name, family, out_buf);
-        if (n > 0) {
-            fping.netutil.sortByDestinationPolicy(out_buf[0..n]) catch {};
-            return if (all) out_buf[0..n] else out_buf[0..1];
-        }
+    // getaddrinfo's sources: files (cli/hosts.zig), then DNS
+    // (rdns.lookupHost), both with glibc's rules.
+    var n: usize = 0;
+    if (hosts_file.get(io)) |content| n = hosts.lookup(content, name, family, out_buf);
+    if (n == 0) {
+        const dns_family: ?fping.rdns.Family = if (family) |f| switch (f) {
+            .ip4 => .v4,
+            .ip6 => .v6,
+        } else null;
+        var dns_buf: [32]fping.rdns.Address = undefined;
+        n = try fping.rdns.lookupHost(name, dns_family, dns_buf[0..@min(dns_buf.len, out_buf.len)], .{});
+        for (dns_buf[0..n], out_buf[0..n]) |d, *o| o.* = switch (d) {
+            .v4 => |b| .{ .v4 = .{ .port = 0, .addr = @bitCast(b) } },
+            .v6 => |b| .{ .v6 = .{ .port = 0, .flowinfo = 0, .addr = b, .scope_id = 0 } },
+        };
     }
-
-    const HostName = Io.net.HostName;
-    const host = HostName.init(name) catch return error.UnknownHostName;
-    var results_buf: [32]HostName.LookupResult = undefined;
-    var queue: Io.Queue(HostName.LookupResult) = .init(&results_buf);
-    // std documents no upper bound on the number of results (every
-    // /etc/hosts line and DNS record is one), and lookup() blocks once the
-    // queue is full, so the queue must be drained while lookup runs. A
-    // concurrent task is required; Io.async may run lookup inline.
-    const lookup_opts: HostName.LookupOptions = .{ .port = 0, .family = family };
-    const n = if (io.concurrent(HostName.lookup, .{ host, io, &queue, lookup_opts })) |future| blk: {
-        var lookup_future = future;
-        defer _ = lookup_future.cancel(io) catch {};
-        const count = collectAddresses(io, &queue, out_buf);
-        try lookup_future.await(io);
-        break :blk count;
-    } else |_| blk: {
-        // No unit of concurrency (e.g. a single-threaded Io): look up inline
-        // as before; only names with more results than the queue holds block.
-        try HostName.lookup(host, io, &queue, lookup_opts);
-        break :blk collectAddresses(io, &queue, out_buf);
-    };
-    if (n == 0) return error.UnknownHostName;
     // fping takes getaddrinfo results in order, which glibc sorts per
-    // RFC 6724 (e.g. ::1 before 127.0.0.1 for "localhost"); std's lookup
-    // returns /etc/hosts and DNS order, so sort here to match.
-    // Only an over-long result (> max_sort_addrs) is refused; keep lookup order then.
+    // RFC 6724 (e.g. ::1 before 127.0.0.1 for "localhost"), so sort here
+    // too. Only an over-long result (> max_sort_addrs) is refused; keep
+    // lookup order then.
     fping.netutil.sortByDestinationPolicy(out_buf[0..n]) catch {};
     return if (all) out_buf[0..n] else out_buf[0..1];
 }
